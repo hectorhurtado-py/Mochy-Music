@@ -170,6 +170,10 @@ class HomeViewModel @Inject constructor(
     /** name of the installed service module currently replacing Home & algorithm (e.g. "Spotify", "Apple Music"), or null for default catalog */
     val activeHomeServiceName = MutableStateFlow<String?>(null)
 
+    /** "Your mixes": three mixes grown from the songs you like on Spotify, empty when Spotify isn't signed in */
+    val yourMixes = MutableStateFlow<List<HomeMix>?>(null)
+    private var yourMixesJob: Job? = null
+
     // keep video shelf flows lazy so offscreen home tabs stop holding active background combines
     val feedVideoKinds: StateFlow<Map<Int, FeedVideoKind>> = homePage
         .map { page ->
@@ -220,6 +224,7 @@ class HomeViewModel @Inject constructor(
 
     private val recommender = HomeRecommender(database, ::artistPage)
     private val signals = ListeningSignals(context)
+    private val yourMixesBuilder = YourMixesBuilder(context, database)
 
     val allLocalItems = MutableStateFlow<List<LocalItem>>(emptyList())
     val allYtItems = MutableStateFlow<List<CatalogItem>>(emptyList())
@@ -1083,11 +1088,32 @@ class HomeViewModel @Inject constructor(
                 if (starterSongs.value == null) starterSongs.value = emptyList()
             }
             if (!offlineMode) loadExtraServiceShelves()
+            if (!offlineMode) loadYourMixes()
         } finally {
             // drop raw artist pages once the rows built from them are published
             artistPages.clear()
         }
         lastLoadAt = SystemClock.elapsedRealtime()
+    }
+
+    // built on its own so reading the Spotify likes and matching them never holds up the rest of Home; one build at a time
+    private fun loadYourMixes() {
+        if (yourMixesJob?.isActive == true) return
+        yourMixesJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val hideExplicit = context.dataStore.get(HideExplicitKey, false)
+                val hideAi = hidesAi()
+                val mixes = yourMixesBuilder.build(recommender.profile(signals), hideExplicit)
+                    .map { mix -> mix.copy(songs = mix.songs.filterNot { hideAi && it.isAiMusic() }) }
+                    .filter { it.songs.isNotEmpty() }
+                // a failed build keeps the mixes already on screen
+                if (mixes.isNotEmpty() || yourMixes.value == null) yourMixes.value = mixes
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportException(e)
+            }
+        }
     }
 
     // the catalog's own home only loads while it's in the app graph's home stack; unplugged, home keeps to your library

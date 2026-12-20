@@ -168,6 +168,7 @@ import com.mochyy.mochymusic.utils.FeedVideoKind
 import com.mochyy.mochymusic.utils.HomeVideo
 import com.mochyy.mochymusic.utils.rememberEnumPreference
 import com.mochyy.mochymusic.viewmodels.HomeCategory
+import com.mochyy.mochymusic.viewmodels.HomeMix
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.flow.drop
@@ -209,6 +210,7 @@ sealed class HomeSection(val id: String) {
     data object DontForgetTheseSongs : HomeSection("dont_forget_these_songs")
     data object AccountPlaylists : HomeSection("account_playlists")
     data object Pinned : HomeSection("pinned")
+    data object YourMixes : HomeSection("your_mixes")
     data object FromTheCommunity : HomeSection("from_the_community")
     data object ArtistList : HomeSection("artist_list")
     data object AllTimeHits : HomeSection("all_time_hits")
@@ -714,6 +716,7 @@ fun HomeScreen(
     val feedVideoKinds by viewModel.feedVideoKinds.collectAsStateWithLifecycle()
     val feedVideoRows by viewModel.feedVideoRows.collectAsStateWithLifecycle()
     val homeCategories by viewModel.homeCategories.collectAsStateWithLifecycle()
+    val yourMixes by viewModel.yourMixes.collectAsStateWithLifecycle()
     val activeHomeServiceName by viewModel.activeHomeServiceName.collectAsStateWithLifecycle()
 
     val speedDialItems by viewModel.speedDialItems.collectAsStateWithLifecycle()
@@ -1131,6 +1134,28 @@ fun HomeScreen(
         )
     }
 
+    // a "Your mixes" card plays the whole mix in its order; a long press shuffles it
+    val mixCard: @Composable (HomeMix) -> Unit = { mix ->
+        fun play(shuffled: Boolean) {
+            val items = (if (shuffled) mix.songs.shuffled() else mix.songs).map { it.toMediaItem() }
+            if (items.isNotEmpty()) playerConnection.playQueue(ListQueue(title = mix.title, items = items))
+        }
+        HomeCoverCard(
+            title = mix.title,
+            subtitle = mix.subtitle,
+            thumbnailUrl = mix.thumbnailUrl,
+            modifier = Modifier.combinedClickable(
+                interactionSource = null,
+                indication = HomeCardHighlight,
+                onClick = { play(shuffled = false) },
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    play(shuffled = true)
+                },
+            ),
+        )
+    }
+
     // the song rows of the paged grids: Most Played numbers them, History and Don't Forget don't
     val rankedTrackRow: @Composable (Int, Song) -> Unit = { index, song ->
         HomeTrackRow(
@@ -1177,6 +1202,7 @@ fun HomeScreen(
 
             if (recentlyPlayed?.isNotEmpty() == true) list.add(HomeSection.RecentlyPlayed)
             if (pinnedItems.isNotEmpty()) list.add(HomeSection.Pinned)
+            if (yourMixes?.isNotEmpty() == true) list.add(HomeSection.YourMixes)
             if (userRecommendedSongs.isNotEmpty()) list.add(HomeSection.RecommendedForYou)
             if (mostPlayedSongsForHome?.isNotEmpty() == true) list.add(HomeSection.MostPlayed)
             addCategories()
@@ -1499,6 +1525,16 @@ fun HomeScreen(
                                 }
                                 homeItem("pinned_list", revealSeen, "cardRow") {
                                     HomeCardRow("pinned", items, revealSeen, key = { it.id }, content = ytItemCard)
+                                }
+                            }
+                        }
+                        HomeSection.YourMixes -> {
+                            yourMixes?.takeIf { it.isNotEmpty() }?.let { mixes ->
+                                homeItem("your_mixes_title", revealSeen, "title") {
+                                    HomeSectionTitle(title = stringResource(R.string.home_your_mixes))
+                                }
+                                homeItem("your_mixes_list", revealSeen, "cardRow") {
+                                    HomeCardRow("your_mixes", mixes, revealSeen, key = { it.id }, content = mixCard)
                                 }
                             }
                         }
