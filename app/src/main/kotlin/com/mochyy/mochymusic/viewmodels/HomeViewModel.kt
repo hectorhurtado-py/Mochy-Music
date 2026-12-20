@@ -182,6 +182,12 @@ class HomeViewModel @Inject constructor(
     /** the mixes already kept in the library, by [YourMixesBuilder.savedKey], so their button shows a tick */
     val savedMixKeys = MutableStateFlow<Set<String>>(emptySet())
 
+    /** "mixes of your artists": a few mixes grown from the genres and artists you have the most of */
+    val styleMixes = MutableStateFlow<List<HomeMix>?>(null)
+
+    /** the ids of the mixes kept as playlists that renew every week */
+    val liveMixIds = MutableStateFlow<Set<String>>(emptySet())
+
     // keep video shelf flows lazy so offscreen home tabs stop holding active background combines
     val feedVideoKinds: StateFlow<Map<Int, FeedVideoKind>> = homePage
         .map { page ->
@@ -1111,7 +1117,8 @@ class HomeViewModel @Inject constructor(
             try {
                 if (yourMixes.value == null) {
                     yourMixesBuilder.cached()?.let { cached ->
-                        yourMixes.value = cached.mixes
+                        yourMixes.value = cached.mixes.moods
+                        styleMixes.value = cached.mixes.styles
                         yourMixesBuiltAt = cached.builtAt
                     }
                 }
@@ -1121,10 +1128,14 @@ class HomeViewModel @Inject constructor(
 
                 yourMixesLoading.value = true
                 val hideExplicit = context.dataStore.get(HideExplicitKey, false)
-                val mixes = yourMixesBuilder.build(recommender.profile(signals), hideExplicit, hidesAi())
+                val built = yourMixesBuilder.build(recommender.profile(signals), hideExplicit, hidesAi())
                 // a failed build keeps the mixes already on screen
-                if (mixes.isNotEmpty() || yourMixes.value == null) yourMixes.value = mixes
-                if (mixes.isNotEmpty()) yourMixesBuiltAt = System.currentTimeMillis()
+                if (built.moods.isNotEmpty() || yourMixes.value == null) yourMixes.value = built.moods
+                if (built.styles.isNotEmpty() || styleMixes.value == null) styleMixes.value = built.styles
+                if (built.moods.isNotEmpty() || built.styles.isNotEmpty()) {
+                    yourMixesBuiltAt = System.currentTimeMillis()
+                    refreshLiveMixes(built.moods + built.styles)
+                }
                 refreshSavedMixes()
             } catch (e: CancellationException) {
                 throw e
@@ -1136,9 +1147,6 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** what tells a mix apart when marking it saved */
-    fun mixSavedKey(mix: HomeMix): String = yourMixesBuilder.savedKey(mix)
-
     /** the button next to "Your mixes": new mixes now instead of waiting for the next ones */
     fun rebuildYourMixes() = loadYourMixes(force = true)
 
@@ -1148,26 +1156,37 @@ class HomeViewModel @Inject constructor(
         val stillThere = saved.filter { (_, playlistId) -> database.playlist(playlistId).first() != null }
         if (stillThere.size != saved.size) yourMixesBuilder.rememberSaved(stillThere)
         savedMixKeys.value = stillThere.keys
+
+        val live = yourMixesBuilder.liveMixes()
+        val liveThere = live.filter { (_, entry) -> database.playlist(entry.playlistId).first() != null }
+        if (liveThere.size != live.size) yourMixesBuilder.rememberLive(liveThere)
+        liveMixIds.value = liveThere.keys
     }
 
-    /**
-     * keeps a mix as a playlist of your own in the library, songs and order as they are now.
-     * false when that same mix is already there, so it isn't saved twice
-     */
-    fun saveMixToLibrary(mix: HomeMix, name: String): Boolean {
-        if (mix.songs.isEmpty()) return false
-        val key = yourMixesBuilder.savedKey(mix)
-        if (key in savedMixKeys.value) return false
-        val playlist = com.mochyy.mochymusic.db.entities.PlaylistEntity(
-            name = name,
-            bookmarkedAt = java.time.LocalDateTime.now(),
-            isEditable = true,
-            thumbnailUrl = mix.thumbnailUrl,
-        )
-        savedMixKeys.value = savedMixKeys.value + key
-        yourMixesBuilder.rememberSaved(yourMixesBuilder.savedMixes() + (key to playlist.id))
+    // a weekly playlist a week old gets the songs of the newest mix of the same kind, keeping its name
+    private suspend fun refreshLiveMixes(mixes: List<HomeMix>) {
+        val now = System.currentTimeMillis()
+        val live = yourMixesBuilder.liveMixes().toMutableMap()
+        var changed = false
+        live.forEach { (mixId, entry) ->
+            if (now - entry.refreshedAt < LIVE_MIX_EVERY_MS) return@forEach
+            val mix = mixes.firstOrNull { it.id == mixId } ?: return@forEach
+            val playlist = database.playlist(entry.playlistId).first()?.playlist ?: return@forEach
+            writePlaylistSongs(playlist.copy(thumbnailUrl = mix.thumbnailUrl, lastUpdateTime = java.time.LocalDateTime.now()), mix, replace = true)
+            live[mixId] = entry.copy(refreshedAt = now)
+            changed = true
+        }
+        if (changed) yourMixesBuilder.rememberLive(live)
+    }
+
+    private fun writePlaylistSongs(playlist: com.mochyy.mochymusic.db.entities.PlaylistEntity, mix: HomeMix, replace: Boolean) {
         database.transaction {
-            insert(playlist)
+            if (replace) {
+                clearPlaylist(playlist.id)
+                update(playlist)
+            } else {
+                insert(playlist)
+            }
             mix.songs.forEachIndexed { index, song ->
                 insert(song)
                 insert(
@@ -1179,8 +1198,35 @@ class HomeViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    /**
+     * keeps a mix as a playlist of your own in the library, songs and order as they are now; with [live]
+     * the playlist gets this mix's newest songs every week. false when it's already there, so it isn't saved twice
+     */
+    fun saveMixToLibrary(mix: HomeMix, name: String, live: Boolean = false): Boolean {
+        if (mix.songs.isEmpty()) return false
+        val key = yourMixesBuilder.savedKey(mix)
+        if (if (live) mix.id in liveMixIds.value else key in savedMixKeys.value) return false
+        val playlist = com.mochyy.mochymusic.db.entities.PlaylistEntity(
+            name = name,
+            bookmarkedAt = java.time.LocalDateTime.now(),
+            isEditable = true,
+            thumbnailUrl = mix.thumbnailUrl,
+        )
+        if (live) {
+            liveMixIds.value = liveMixIds.value + mix.id
+            yourMixesBuilder.rememberLive(yourMixesBuilder.liveMixes() + (mix.id to LiveMix(playlist.id, System.currentTimeMillis())))
+        } else {
+            savedMixKeys.value = savedMixKeys.value + key
+            yourMixesBuilder.rememberSaved(yourMixesBuilder.savedMixes() + (key to playlist.id))
+        }
+        writePlaylistSongs(playlist, mix, replace = false)
         return true
     }
+
+    /** what tells a mix apart when marking it saved */
+    fun mixSavedKey(mix: HomeMix): String = yourMixesBuilder.savedKey(mix)
 
     // the catalog's own home only loads while it's in the app graph's home stack; unplugged, home keeps to your library
     private fun homeUsesCatalog(): Boolean =
