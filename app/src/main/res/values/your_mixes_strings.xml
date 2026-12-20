@@ -8,4 +8,7 @@
     <string name="mix_mood_romantic">Romantic mix</string>
     <string name="mix_save_to_library">Save to library</string>
     <string name="mix_saved_to_library">Saved \"%1$s\" to your library</string>
+    <string name="mix_already_saved">Already in your library</string>
+    <string name="mix_rebuild">Make new mixes</string>
+    <string name="mix_building">Creating your mixes…</string>
 </resources>

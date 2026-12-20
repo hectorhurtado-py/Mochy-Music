@@ -176,6 +176,12 @@ class HomeViewModel @Inject constructor(
     @Volatile
     private var yourMixesBuiltAt = 0L
 
+    /** true while new mixes are being made, so Home can say so instead of showing nothing */
+    val yourMixesLoading = MutableStateFlow(false)
+
+    /** the mixes already kept in the library, by [YourMixesBuilder.savedKey], so their button shows a tick */
+    val savedMixKeys = MutableStateFlow<Set<String>>(emptySet())
+
     // keep video shelf flows lazy so offscreen home tabs stop holding active background combines
     val feedVideoKinds: StateFlow<Map<Int, FeedVideoKind>> = homePage
         .map { page ->
@@ -1098,8 +1104,8 @@ class HomeViewModel @Inject constructor(
         lastLoadAt = SystemClock.elapsedRealtime()
     }
 
-    // built on its own so it never holds up the rest of Home; the last mixes show at once from disk and are made again every few hours
-    private fun loadYourMixes() {
+    // built on its own so it never holds up the rest of Home; the last mixes show at once from disk and are made again every few hours, or right away when [force]
+    private fun loadYourMixes(force: Boolean = false) {
         if (yourMixesJob?.isActive == true) return
         yourMixesJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -1109,32 +1115,58 @@ class HomeViewModel @Inject constructor(
                         yourMixesBuiltAt = cached.builtAt
                     }
                 }
+                refreshSavedMixes()
                 val fresh = System.currentTimeMillis() - yourMixesBuiltAt < YOUR_MIXES_MAX_AGE_MS
-                if (fresh && yourMixes.value?.isNotEmpty() == true) return@launch
+                if (!force && fresh && yourMixes.value?.isNotEmpty() == true) return@launch
 
+                yourMixesLoading.value = true
                 val hideExplicit = context.dataStore.get(HideExplicitKey, false)
                 val mixes = yourMixesBuilder.build(recommender.profile(signals), hideExplicit, hidesAi())
                 // a failed build keeps the mixes already on screen
                 if (mixes.isNotEmpty() || yourMixes.value == null) yourMixes.value = mixes
                 if (mixes.isNotEmpty()) yourMixesBuiltAt = System.currentTimeMillis()
+                refreshSavedMixes()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 reportException(e)
+            } finally {
+                yourMixesLoading.value = false
             }
         }
     }
 
-    /** keeps a mix as a playlist of your own in the library, songs and order as they are now */
-    fun saveMixToLibrary(mix: HomeMix, name: String) {
-        if (mix.songs.isEmpty()) return
+    /** what tells a mix apart when marking it saved */
+    fun mixSavedKey(mix: HomeMix): String = yourMixesBuilder.savedKey(mix)
+
+    /** the button next to "Your mixes": new mixes now instead of waiting for the next ones */
+    fun rebuildYourMixes() = loadYourMixes(force = true)
+
+    // a saved mix whose playlist was deleted since loses its tick and can be saved again
+    private suspend fun refreshSavedMixes() {
+        val saved = yourMixesBuilder.savedMixes()
+        val stillThere = saved.filter { (_, playlistId) -> database.playlist(playlistId).first() != null }
+        if (stillThere.size != saved.size) yourMixesBuilder.rememberSaved(stillThere)
+        savedMixKeys.value = stillThere.keys
+    }
+
+    /**
+     * keeps a mix as a playlist of your own in the library, songs and order as they are now.
+     * false when that same mix is already there, so it isn't saved twice
+     */
+    fun saveMixToLibrary(mix: HomeMix, name: String): Boolean {
+        if (mix.songs.isEmpty()) return false
+        val key = yourMixesBuilder.savedKey(mix)
+        if (key in savedMixKeys.value) return false
+        val playlist = com.mochyy.mochymusic.db.entities.PlaylistEntity(
+            name = name,
+            bookmarkedAt = java.time.LocalDateTime.now(),
+            isEditable = true,
+            thumbnailUrl = mix.thumbnailUrl,
+        )
+        savedMixKeys.value = savedMixKeys.value + key
+        yourMixesBuilder.rememberSaved(yourMixesBuilder.savedMixes() + (key to playlist.id))
         database.transaction {
-            val playlist = com.mochyy.mochymusic.db.entities.PlaylistEntity(
-                name = name,
-                bookmarkedAt = java.time.LocalDateTime.now(),
-                isEditable = true,
-                thumbnailUrl = mix.thumbnailUrl,
-            )
             insert(playlist)
             mix.songs.forEachIndexed { index, song ->
                 insert(song)
@@ -1147,6 +1179,7 @@ class HomeViewModel @Inject constructor(
                 )
             }
         }
+        return true
     }
 
     // the catalog's own home only loads while it's in the app graph's home stack; unplugged, home keeps to your library

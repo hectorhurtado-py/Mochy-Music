@@ -203,6 +203,23 @@ class YourMixesBuilder(
 
     class CachedMixes(val builtAt: Long, val mixes: List<HomeMix>)
 
+    // ---- mixes saved to the library ----------------------------------------------------------------
+
+    /** the same songs in the same mood make the same mix, whenever it was built */
+    fun savedKey(mix: HomeMix): String = "${mix.mood.key}:${mix.songs.joinToString(",") { it.id }.hashCode()}"
+
+    /** mixes saved before, as their key and the playlist they were saved as */
+    fun savedMixes(): Map<String, String> =
+        prefs.getStringSet(SAVED_KEY, emptySet()).orEmpty()
+            .mapNotNull { entry -> entry.split('|', limit = 2).takeIf { it.size == 2 }?.let { it[0] to it[1] } }
+            .toMap()
+
+    fun rememberSaved(saved: Map<String, String>) {
+        // only the latest few, a mix from weeks ago is never on screen again
+        val kept = saved.entries.toList().takeLast(MAX_SAVED_REMEMBERED)
+        prefs.edit { putStringSet(SAVED_KEY, kept.mapTo(HashSet()) { "${it.key}|${it.value}" }) }
+    }
+
     // ---- build -----------------------------------------------------------------------------------
 
     suspend fun build(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): List<HomeMix> = withContext(Dispatchers.IO) {
@@ -652,5 +669,7 @@ class YourMixesBuilder(
         const val GENRE_PREFIX = "genre_"
         const val MISS_PREFIX = "genre_miss_"
         const val DAY_MS = 86_400_000L
+        const val SAVED_KEY = "saved_mixes"
+        const val MAX_SAVED_REMEMBERED = 60
     }
 }
