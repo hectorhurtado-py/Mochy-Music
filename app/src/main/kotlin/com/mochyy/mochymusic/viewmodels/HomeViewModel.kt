@@ -170,9 +170,11 @@ class HomeViewModel @Inject constructor(
     /** name of the installed service module currently replacing Home & algorithm (e.g. "Spotify", "Apple Music"), or null for default catalog */
     val activeHomeServiceName = MutableStateFlow<String?>(null)
 
-    /** "Your mixes": three mixes grown from the songs you like on Spotify, empty when Spotify isn't signed in */
+    /** "Your mixes": six mood mixes grown from your liked songs, library and what you've been playing */
     val yourMixes = MutableStateFlow<List<HomeMix>?>(null)
     private var yourMixesJob: Job? = null
+    @Volatile
+    private var yourMixesBuiltAt = 0L
 
     // keep video shelf flows lazy so offscreen home tabs stop holding active background combines
     val feedVideoKinds: StateFlow<Map<Int, FeedVideoKind>> = homePage
@@ -1088,7 +1090,7 @@ class HomeViewModel @Inject constructor(
                 if (starterSongs.value == null) starterSongs.value = emptyList()
             }
             if (!offlineMode) loadExtraServiceShelves()
-            if (!offlineMode) loadYourMixes()
+            loadYourMixes()
         } finally {
             // drop raw artist pages once the rows built from them are published
             artistPages.clear()
@@ -1096,22 +1098,53 @@ class HomeViewModel @Inject constructor(
         lastLoadAt = SystemClock.elapsedRealtime()
     }
 
-    // built on its own so reading the Spotify likes and matching them never holds up the rest of Home; one build at a time
+    // built on its own so it never holds up the rest of Home; the last mixes show at once from disk and are made again every few hours
     private fun loadYourMixes() {
         if (yourMixesJob?.isActive == true) return
         yourMixesJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (yourMixes.value == null) {
+                    yourMixesBuilder.cached()?.let { cached ->
+                        yourMixes.value = cached.mixes
+                        yourMixesBuiltAt = cached.builtAt
+                    }
+                }
+                val fresh = System.currentTimeMillis() - yourMixesBuiltAt < YOUR_MIXES_MAX_AGE_MS
+                if (fresh && yourMixes.value?.isNotEmpty() == true) return@launch
+
                 val hideExplicit = context.dataStore.get(HideExplicitKey, false)
-                val hideAi = hidesAi()
-                val mixes = yourMixesBuilder.build(recommender.profile(signals), hideExplicit)
-                    .map { mix -> mix.copy(songs = mix.songs.filterNot { hideAi && it.isAiMusic() }) }
-                    .filter { it.songs.isNotEmpty() }
+                val mixes = yourMixesBuilder.build(recommender.profile(signals), hideExplicit, hidesAi())
                 // a failed build keeps the mixes already on screen
                 if (mixes.isNotEmpty() || yourMixes.value == null) yourMixes.value = mixes
+                if (mixes.isNotEmpty()) yourMixesBuiltAt = System.currentTimeMillis()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 reportException(e)
+            }
+        }
+    }
+
+    /** keeps a mix as a playlist of your own in the library, songs and order as they are now */
+    fun saveMixToLibrary(mix: HomeMix, name: String) {
+        if (mix.songs.isEmpty()) return
+        database.transaction {
+            val playlist = com.mochyy.mochymusic.db.entities.PlaylistEntity(
+                name = name,
+                bookmarkedAt = java.time.LocalDateTime.now(),
+                isEditable = true,
+                thumbnailUrl = mix.thumbnailUrl,
+            )
+            insert(playlist)
+            mix.songs.forEachIndexed { index, song ->
+                insert(song)
+                insert(
+                    com.mochyy.mochymusic.db.entities.PlaylistSongMap(
+                        songId = song.id,
+                        playlistId = playlist.id,
+                        position = index,
+                    ),
+                )
             }
         }
     }

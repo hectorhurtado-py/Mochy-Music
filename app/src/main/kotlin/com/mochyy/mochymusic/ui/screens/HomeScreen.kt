@@ -1134,16 +1134,35 @@ fun HomeScreen(
         )
     }
 
-    // a "Your mixes" card plays the whole mix in its order; a long press shuffles it
+    // a "Your mixes" card: tap plays the mix in its order, a long press shuffles it, the button on the cover keeps it in the library
     val mixCard: @Composable (HomeMix) -> Unit = { mix ->
+        val mixTitle = stringResource(mix.mood.titleRes)
         fun play(shuffled: Boolean) {
             val items = (if (shuffled) mix.songs.shuffled() else mix.songs).map { it.toMediaItem() }
-            if (items.isNotEmpty()) playerConnection.playQueue(ListQueue(title = mix.title, items = items))
+            if (items.isNotEmpty()) playerConnection.playQueue(ListQueue(title = mixTitle, items = items))
         }
         HomeCoverCard(
-            title = mix.title,
+            title = mixTitle,
             subtitle = mix.subtitle,
             thumbnailUrl = mix.thumbnailUrl,
+            cover = {
+                MixCover(
+                    mix = mix,
+                    title = mixTitle,
+                    onSave = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        // the date keeps today's mix apart from the ones saved before it
+                        val date = java.time.LocalDate.now().format(java.time.format.DateTimeFormatter.ofPattern("d MMM"))
+                        val name = "$mixTitle · $date"
+                        viewModel.saveMixToLibrary(mix, name)
+                        com.mochyy.mochymusic.ui.component.TopToaster.show(
+                            text = context.getString(R.string.mix_saved_to_library, name),
+                            thumbnail = mix.thumbnailUrl,
+                            iconRes = R.drawable.playlist_add,
+                        )
+                    },
+                )
+            },
             modifier = Modifier.combinedClickable(
                 interactionSource = null,
                 indication = HomeCardHighlight,
@@ -2086,5 +2105,57 @@ fun HomeScreen(
 
         }
     }
+    }
+}
+
+/** a mix's cover: its first song's art under the mood's colour, the mix's name and a button that saves it */
+@Composable
+private fun MixCover(mix: HomeMix, title: String, onSave: () -> Unit) {
+    val tint = Color(mix.mood.color)
+    Box(modifier = Modifier.fillMaxSize()) {
+        AsyncImage(
+            model = mix.thumbnailUrl,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to tint.copy(alpha = 0.15f),
+                        0.55f to tint.copy(alpha = 0.6f),
+                        1f to tint.copy(alpha = 0.95f),
+                    ),
+                ),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 2,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 10.dp, end = 46.dp, bottom = 10.dp),
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.35f))
+                .clickable(onClick = onSave),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.playlist_add),
+                contentDescription = stringResource(R.string.mix_save_to_library),
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }

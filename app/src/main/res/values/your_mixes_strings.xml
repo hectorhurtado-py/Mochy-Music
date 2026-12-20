@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mix_mood_happy">Happy mix</string>
+    <string name="mix_mood_energy">Energy mix</string>
+    <string name="mix_mood_chill">Chill mix</string>
+    <string name="mix_mood_melancholy">Melancholy mix</string>
+    <string name="mix_mood_party">Party mix</string>
+    <string name="mix_mood_romantic">Romantic mix</string>
+    <string name="mix_save_to_library">Save to library</string>
+    <string name="mix_saved_to_library">Saved \"%1$s\" to your library</string>
+</resources>

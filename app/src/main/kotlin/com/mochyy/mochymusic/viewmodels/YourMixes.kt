@@ -3,299 +3,654 @@
 package com.mochyy.mochymusic.viewmodels
 
 import android.content.Context
+import androidx.annotation.StringRes
+import androidx.core.content.edit
+import com.mochyy.mochymusic.R
 import com.mochyy.mochymusic.backend.CatalogBackend
-import com.mochyy.mochymusic.backend.ServiceIntegrationBackend
 import com.mochyy.mochymusic.db.MusicDatabase
-import com.mochyy.mochymusic.importer.ImportMatches
-import com.mochyy.mochymusic.importer.ImportSource
-import com.mochyy.mochymusic.importer.TrackMatcher
-import com.mochyy.mochymusic.module.IntegrationTrack
-import com.mochyy.mochymusic.module.ServiceIds
+import com.mochyy.mochymusic.db.entities.Song
+import com.mochyy.mochymusic.models.MediaMetadata
+import com.mochyy.mochymusic.models.toMediaMetadata
+import com.mochyy.mochymusic.module.catalog.MoodAndGenres
+import com.mochyy.mochymusic.module.catalog.PlaylistItem
 import com.mochyy.mochymusic.module.catalog.SongItem
 import com.mochyy.mochymusic.playback.queues.YouTubeQueue
 import com.mochyy.mochymusic.utils.ListeningGenres
+import com.mochyy.mochymusic.utils.isAiMusic
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.Locale
 import kotlin.math.exp
+import kotlin.math.min
+import kotlin.random.Random
 
-/** one of the "Your mixes" cards on Home: a few of your liked Spotify songs mixed with similar ones */
+/**
+ * the moods "Your mixes" is made of. a song's mood is guessed from three things, none of them perfect
+ * on their own: whether YouTube Music files it under that mood, its artist's genre, and words in its title.
+ */
+enum class MixMood(
+    val key: String,
+    @param:StringRes val titleRes: Int,
+    /** the card's tint */
+    val color: Long,
+    /** words that name this mood's tile in YouTube Music's "Moods & genres", in English, Spanish and a few more */
+    val tileWords: List<String>,
+    /** how well each genre fits the mood, 0 to 1, matched as a part of the artist's genre name */
+    val genres: Map<String, Double>,
+    /** words in a song title that lean to this mood */
+    val titleWords: List<String>,
+) {
+    HAPPY(
+        "happy", R.string.mix_mood_happy, 0xFFF2B33D,
+        listOf("feel good", "buen rollo", "buen humor", "buena onda", "good vibes", "happy", "feliz", "alegr", "bom humor"),
+        mapOf(
+            "disco" to 1.0, "k-pop" to 0.8, "funk" to 0.8, "ska" to 0.8, "soca" to 0.8, "tropical" to 0.8,
+            "samba" to 0.8, "pop" to 0.7, "j-pop" to 0.7, "reggae" to 0.7, "afro" to 0.7, "cumbia" to 0.6,
+            "country" to 0.5, "latin" to 0.5, "dance" to 0.5, "mpb" to 0.5,
+        ),
+        listOf("happy", "feliz", "sunshine", "smile", "sonrisa", "summer", "verano", "alegr", "good day", "buen día", "celebra"),
+    ),
+    ENERGY(
+        "energy", R.string.mix_mood_energy, 0xFFE5533D,
+        listOf("energ", "workout", "entrenamiento", "ejercicio", "gym", "fitness", "treino", "sport"),
+        mapOf(
+            "metal" to 1.0, "punk" to 1.0, "hard rock" to 1.0, "dubstep" to 1.0, "phonk" to 1.0, "hardstyle" to 1.0,
+            "techno" to 0.9, "drum" to 0.9, "edm" to 0.9, "grime" to 0.8, "trance" to 0.8, "rock" to 0.75,
+            "trap" to 0.7, "dance" to 0.7, "house" to 0.7, "rap" to 0.65, "electronic" to 0.65,
+            "hip-hop" to 0.6, "hip hop" to 0.6, "reggaeton" to 0.6, "urbano" to 0.6,
+        ),
+        listOf("power", "fire", "fuego", "rage", "run", "corre", "fight", "warrior", "guerrer", "wild", "salvaje", "boom"),
+    ),
+    CHILL(
+        "chill", R.string.mix_mood_chill, 0xFF4FA7B8,
+        listOf("chill", "relax", "calm", "tranquil", "rilass", "détente"),
+        mapOf(
+            "lo-fi" to 1.0, "lofi" to 1.0, "ambient" to 1.0, "chill" to 1.0, "downtempo" to 1.0, "new age" to 1.0,
+            "easy listening" to 0.9, "trip hop" to 0.9, "bossa" to 0.9, "acoustic" to 0.8, "neo-soul" to 0.8,
+            "jazz" to 0.7, "folk" to 0.6, "classical" to 0.6, "soul" to 0.5, "r&b" to 0.5,
+            "singer/songwriter" to 0.5, "indie" to 0.35,
+        ),
+        listOf("acoustic", "acústic", "lofi", "lo-fi", "chill", "unplugged", "piano", "relax", "calma", "slow", "lento", "sunset", "atardecer"),
+    ),
+    MELANCHOLY(
+        "melancholy", R.string.mix_mood_melancholy, 0xFF5B6BC9,
+        listOf("sad", "trist", "melanc", "heartbreak", "desamor"),
+        mapOf(
+            "emo" to 1.0, "slowcore" to 1.0, "sad" to 1.0, "blues" to 0.8, "ballad" to 0.8, "balada" to 0.8,
+            "singer/songwriter" to 0.7, "shoegaze" to 0.7, "bolero" to 0.6, "dream pop" to 0.6, "indie" to 0.55,
+            "alternative" to 0.55, "grunge" to 0.55, "folk" to 0.5, "soundtrack" to 0.5, "classical" to 0.45,
+        ),
+        listOf(
+            "sad", "triste", "alone", "lonely", "soledad", "lágrima", "llorar", "llora", "cry", "goodbye", "adiós",
+            "miss you", "extraño", "echo de menos", "dolor", "broken", "roto", "rota", "olvid", "lost", "perdí",
+        ),
+    ),
+    PARTY(
+        "party", R.string.mix_mood_party, 0xFFD94FA0,
+        listOf("party", "fiesta", "festa", "fête"),
+        mapOf(
+            "reggaeton" to 1.0, "dembow" to 1.0, "dancehall" to 1.0, "merengue" to 1.0, "guaracha" to 1.0,
+            "moombahton" to 1.0, "baile funk" to 1.0, "urbano" to 0.9, "dance" to 0.9, "cumbia" to 0.9,
+            "edm" to 0.85, "salsa" to 0.85, "afrobeats" to 0.85, "house" to 0.8, "disco" to 0.8, "afro" to 0.7,
+            "latin" to 0.65, "trap" to 0.6, "bachata" to 0.6, "electronic" to 0.55, "hip-hop" to 0.5, "funk" to 0.5,
+        ),
+        listOf("party", "fiesta", "perreo", "perrea", "baila", "bailar", "dance", "club", "discoteca", "noche", "tonight", "remix"),
+    ),
+    ROMANTIC(
+        "romantic", R.string.mix_mood_romantic, 0xFFC9485B,
+        listOf("romance", "romant", "love", "amor"),
+        mapOf(
+            "bolero" to 1.0, "bachata" to 1.0, "romant" to 1.0, "r&b" to 0.9, "kizomba" to 0.9, "ballad" to 0.8,
+            "balada" to 0.8, "neo-soul" to 0.8, "soul" to 0.75, "bossa" to 0.6, "latin pop" to 0.55, "jazz" to 0.45,
+            "pop" to 0.3,
+        ),
+        listOf("love", "amor", "corazón", "heart", "kiss", "beso", "te quiero", "te amo", "contigo", "mi vida", "darling", "querer"),
+    ),
+    ;
+
+    fun genreFit(genre: String?): Double {
+        val g = genre?.lowercase(Locale.ROOT) ?: return 0.0
+        return genres.entries.filter { g.contains(it.key) }.maxOfOrNull { it.value } ?: 0.0
+    }
+
+    fun titleFit(title: String): Double {
+        val t = title.lowercase(Locale.ROOT)
+        return if (titleWords.any { t.contains(it) }) 1.0 else 0.0
+    }
+
+    /** a sad title pulls a song away from the happy and party mixes, an upbeat one away from the sad mix */
+    val opposite: MixMood?
+        get() = when (this) {
+            HAPPY, PARTY -> MELANCHOLY
+            MELANCHOLY -> HAPPY
+            ENERGY -> CHILL
+            CHILL -> ENERGY
+            ROMANTIC -> null
+        }
+}
+
+/** how long a set of mixes stays before Home makes new ones */
+internal const val YOUR_MIXES_MAX_AGE_MS = 6 * 60 * 60 * 1000L
+
+/** one of the "Your mixes" cards on Home */
 data class HomeMix(
     val id: String,
-    val title: String,
+    val mood: MixMood,
+    /** the main artists, shown under the title */
     val subtitle: String,
     val thumbnailUrl: String?,
-    val songs: List<SongItem>,
+    val songs: List<MediaMetadata>,
 )
 
 /**
- * builds Home's "Your mixes" from the songs you like on Spotify, read through the Spotify module's
- * playlists() and playlistTracks(). liked songs are grouped by artist and by the artist's genre, songs
- * from artists you don't play any more are left out, and each mix is your songs mixed with similar
- * ones from the catalog's radio, with only a couple of songs from any one artist.
+ * builds Home's six mood mixes (happy, energy, chill, melancholy, party, romantic) out of Mochy's own
+ * library, no service sign-in needed. every song you have gets a weight: liked songs weigh the most,
+ * then your library, then what you played lately, the playlists you played lately, and the artists and
+ * genres you've been listening to. songs from artists you no longer play are left out, and anything you
+ * skip or marked "not interested" never comes in. each mix is mostly your own songs with similar ones
+ * from the catalog's radio and its mood playlists mixed in, and only two songs per artist.
  */
 class YourMixesBuilder(
     private val context: Context,
     private val database: MusicDatabase,
 ) {
     private val gate = Semaphore(4)
+    private val prefs = context.getSharedPreferences("your_mixes", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true }
+    private val cacheFile = File(context.filesDir, "your_mixes_v2.json")
 
-    private data class ArtistBucket(
-        val name: String,
-        val tracks: List<IntegrationTrack>,
-        val score: Double,
+    /** one song from your library and how much it counts */
+    private class Candidate(
+        val song: Song,
+        var weight: Double,
+        val mainArtist: String,
         var genre: String? = null,
+        var stale: Boolean = false,
+        /** how much you've played this song and its artist lately, 0 when not at all */
+        var recent: Double = 0.0,
     )
 
-    suspend fun build(profile: TasteProfile, hideExplicit: Boolean): List<HomeMix> {
-        if (!ServiceIntegrationBackend.isSignedIn(ServiceIds.SPOTIFY)) return emptyList()
-        val spotify = ServiceIntegrationBackend.module(ServiceIds.SPOTIFY) ?: return emptyList()
+    private class MoodPool(val songs: List<SongItem>, val ids: Set<String>, val artists: Map<String, Int>)
 
-        val likedPlaylist = runCatching { spotify.playlists(limit = 1) }.getOrDefault(emptyList())
-            .firstOrNull { it.isLiked } ?: return emptyList()
-        val liked = runCatching { spotify.playlistTracks(likedPlaylist) }.getOrDefault(emptyList())
-            .filter { it.title.isNotBlank() && it.artist.isNotBlank() }
-        if (liked.isEmpty()) return emptyList()
+    // ---- cache -----------------------------------------------------------------------------------
 
-        val buckets = artistBuckets(liked, profile)
-        if (buckets.isEmpty()) return emptyList()
-        lookUpGenres(buckets)
+    /** the last mixes built, so Home shows them at once on the next launch; null when there are none */
+    suspend fun cached(): CachedMixes? = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!cacheFile.exists()) return@runCatching null
+            val saved = json.decodeFromString<SavedMixes>(cacheFile.readText())
+            CachedMixes(saved.builtAt, saved.mixes.mapNotNull { it.toHomeMix() })
+        }.getOrNull()
+    }
 
-        val groups = pickGroups(buckets)
-        val matcher = if (CatalogBackend.isAvailable.value) {
-            TrackMatcher(ImportMatches.get(context), ImportSource.SPOTIFY)
-        } else {
-            null
-        }
-        try {
-            val used = HashSet<String>()
-            val mixes = mutableListOf<HomeMix>()
-            for ((index, group) in groups.withIndex()) {
-                if (mixes.size >= MAX_MIXES) break
-                buildMix(index, group, matcher, profile, hideExplicit, used)?.let { mixes += it }
-            }
-            return mixes
-        } finally {
-            matcher?.flush()
+    private fun save(mixes: List<HomeMix>) {
+        runCatching {
+            cacheFile.writeText(json.encodeToString(SavedMixes(System.currentTimeMillis(), mixes.map { SavedMix.of(it) })))
         }
     }
 
-    // ---- what you actually listen to -------------------------------------------------------------
+    class CachedMixes(val builtAt: Long, val mixes: List<HomeMix>)
 
-    /**
-     * groups liked songs by their main artist and scores each artist by how much you play them in Mochy
-     * lately, how many of their songs you like, and how recently you liked them. artists you never play
-     * and haven't liked anything from in months are dropped, and so is anyone you keep skipping.
-     */
-    private suspend fun artistBuckets(liked: List<IntegrationTrack>, profile: TasteProfile): List<ArtistBucket> {
-        val now = System.currentTimeMillis()
-        val events = runCatching { database.eventsSince(now - DAY_MS * LISTEN_WINDOW_DAYS) }.getOrDefault(emptyList())
-        val played = HashMap<String, Double>()
-        events.forEach { event ->
-            val ageDays = (now - event.event.timestamp.toEpochMs()) / DAY_MS.toDouble()
-            val weight = exp(-ageDays.coerceAtLeast(0.0) / 21.0)
-            event.song.artists.forEach { artist -> played.merge(artist.name.normalized(), weight, Double::plus) }
-        }
+    // ---- build -----------------------------------------------------------------------------------
 
-        val byArtist = liked
-            .filter { mainArtist(it).normalized() !in profile.avoidArtists }
-            .groupBy { mainArtist(it).normalized() }
+    suspend fun build(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): List<HomeMix> = withContext(Dispatchers.IO) {
+        val candidates = tasteCandidates(profile, hideExplicit, hideAi)
+        if (candidates.isEmpty()) return@withContext emptyList()
 
-        val all = byArtist.mapNotNull { (key, tracks) ->
-            if (key.isBlank()) return@mapNotNull null
-            val newestLikeDays = tracks.mapNotNull { it.addedAtMs }.maxOrNull()?.let { (now - it) / DAY_MS.toDouble() }
-            val playScore = played[key] ?: 0.0
-            val recentLike = newestLikeDays != null && newestLikeDays <= RECENT_LIKE_DAYS
-            ArtistBucket(
-                name = mainArtist(tracks.first()),
-                tracks = tracks.sortedByDescending { it.addedAtMs ?: 0L },
-                score = playScore * 3.0 +
-                    tracks.size.coerceAtMost(10) * 0.5 +
-                    (newestLikeDays?.let { exp(-it / 90.0) * 2.0 } ?: 0.0),
-            ).takeIf { playScore > 0.0 || recentLike }
-        }
+        lookUpGenres(candidates)
+        addGenreAffinity(candidates)
 
-        // a fresh install has no play history and spotify may not say when a song was liked: then the most liked artists stand in
-        val kept = all.ifEmpty {
-            byArtist.entries
-                .filter { it.key.isNotBlank() }
-                .map { (_, tracks) -> ArtistBucket(mainArtist(tracks.first()), tracks, tracks.size.toDouble()) }
-        }
-        return kept.sortedByDescending { it.score }.take(MAX_ARTISTS)
-    }
-
-    private suspend fun lookUpGenres(buckets: List<ArtistBucket>) = coroutineScope {
-        buckets.map { bucket ->
-            async(Dispatchers.IO) {
-                bucket.genre = gate.withPermit {
-                    withTimeoutOrNull(GENRE_TIMEOUT_MS) {
-                        runCatching { ListeningGenres.artistGenre(bucket.name) }.getOrNull()
-                    }
-                }?.trim()?.takeIf { it.isNotEmpty() }
-            }
-        }.awaitAll()
-    }
-
-    // ---- grouping ---------------------------------------------------------------------------------
-
-    private data class MixGroup(val title: String, val artists: List<ArtistBucket>)
-
-    /** one group per genre your top artists share, then single artists without a known genre to fill up to three */
-    private fun pickGroups(buckets: List<ArtistBucket>): List<MixGroup> {
-        val byGenre = buckets
+        val pools = if (CatalogBackend.isAvailable.value) moodPools(hideExplicit) else emptyMap()
+        val artistGenres = candidates.values
             .filter { it.genre != null }
-            .groupBy { it.genre!!.lowercase(Locale.ROOT) }
-            .values
-            .sortedByDescending { group -> group.sumOf { it.score } }
-            .map { group ->
-                val artists = group.sortedByDescending { it.score }.take(ARTISTS_PER_GROUP)
-                MixGroup(title = artists.first().genre!!.titleCase(), artists = artists)
+            .associate { it.mainArtist.normalized() to it.genre!! }
+
+        val fits = candidates.values.associateWith { c -> MixMood.entries.associateWith { mood -> ownFit(c, mood, pools[mood]) } }
+        val eligible = MixMood.entries.associateWith { mood ->
+            candidates.values.filter { c -> !c.stale && (fits[c]?.get(mood) ?: 0.0) >= MIN_FIT }
+        }
+
+        // the moods with the fewest songs of yours pick first, so a rare mood isn't left with nothing
+        val used = HashSet<String>()
+        val built = mutableMapOf<MixMood, HomeMix>()
+        for (mood in MixMood.entries.sortedBy { eligible[it]?.size ?: 0 }) {
+            val own = pickOwn(mood, eligible[mood].orEmpty(), fits, used)
+            val similar = similarSongs(mood, own, pools[mood], artistGenres, candidates, profile, hideExplicit, hideAi, used)
+            val songs = arrange(own, similar)
+            if (songs.size < MIN_SONGS) continue
+            songs.forEach { used += it.id }
+            built[mood] = HomeMix(
+                id = "your_mix_${mood.key}",
+                mood = mood,
+                subtitle = songs.flatMap { it.artists.take(1) }.map { it.name }
+                    .filter { it.isNotBlank() }
+                    .groupingBy { it }.eachCount().entries
+                    .sortedByDescending { it.value }
+                    .take(3)
+                    .joinToString(", ") { it.key },
+                thumbnailUrl = own.firstOrNull()?.thumbnailUrl ?: songs.first().thumbnailUrl,
+                songs = songs,
+            )
+        }
+        // always in the same order on screen, whatever order they were built in
+        val mixes = MixMood.entries.mapNotNull { built[it] }
+        if (mixes.isNotEmpty()) save(mixes)
+        mixes
+    }
+
+    // ---- what you like and listen to ---------------------------------------------------------------
+
+    private suspend fun tasteCandidates(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): Map<String, Candidate> {
+        val now = System.currentTimeMillis()
+        val liked = runCatching { database.recentLikedSongs(MAX_LIKED) }.getOrDefault(emptyList())
+        val library = runCatching { database.songsByCreateDateAsc().first().takeLast(MAX_LIBRARY) }.getOrDefault(emptyList())
+        val events = runCatching { database.eventsSince(now - DAY_MS * LISTEN_DAYS) }.getOrDefault(emptyList())
+        val playlists = runCatching { database.recentlyPlayedPlaylists(RECENT_PLAYLISTS).first() }.getOrDefault(emptyList())
+        val playlistSongs = playlists.mapIndexed { rank, playlist ->
+            val songs = runCatching { database.playlistSongs(playlist.id).first().map { it.song } }.getOrDefault(emptyList())
+            // the playlist you played last counts the most
+            songs.take(PLAYLIST_SONGS) to (1.0 - rank * 0.1).coerceAtLeast(0.3)
+        }
+
+        // how much you've played each artist lately, newer plays counting more
+        val artistPlays = HashMap<String, Double>()
+        val songPlays = HashMap<String, Double>()
+        val played = HashMap<String, Song>()
+        events.forEach { e ->
+            val ageDays = (now - e.event.timestamp.toEpochMs()) / DAY_MS.toDouble()
+            val w = exp(-ageDays.coerceAtLeast(0.0) / 21.0)
+            songPlays.merge(e.song.id, w, Double::plus)
+            played[e.song.id] = e.song
+            e.song.artists.forEach { artistPlays.merge(it.name.normalized(), w, Double::plus) }
+        }
+        val maxArtist = artistPlays.values.maxOrNull()?.takeIf { it > 0 } ?: 1.0
+
+        val out = LinkedHashMap<String, Candidate>()
+        fun add(song: Song, weight: Double) {
+            if (!usable(song, profile, hideExplicit, hideAi)) return
+            out.getOrPut(song.id) { Candidate(song, 0.0, song.artists.firstOrNull()?.name.orEmpty()) }.weight += weight
+        }
+
+        liked.forEach { song ->
+            val ageDays = song.song.likedDate?.let { (now - it.toEpochMs()) / DAY_MS.toDouble() }
+            add(song, LIKED_WEIGHT + (ageDays?.let { exp(-it / 120.0) } ?: 0.0))
+        }
+        library.forEach { add(it, LIBRARY_WEIGHT) }
+        playlistSongs.forEach { (songs, w) -> songs.forEach { add(it, PLAYLIST_WEIGHT * w) } }
+        played.values.forEach { add(it, 0.0) }
+
+        out.values.forEach { c ->
+            c.weight += min(2.0, (songPlays[c.song.id] ?: 0.0) * 0.7)
+            val artistAffinity = (artistPlays[c.mainArtist.normalized()] ?: 0.0) / maxArtist
+            c.weight += ARTIST_WEIGHT * artistAffinity
+            c.recent = (songPlays[c.song.id] ?: 0.0) + artistAffinity
+
+            // what you don't listen to any more: an artist you haven't played in three months, liked or saved long ago
+            val heardLately = (songPlays[c.song.id] ?: 0.0) > 0.0 || artistAffinity > 0.0
+            val likedAgeDays = c.song.song.likedDate?.let { (now - it.toEpochMs()) / DAY_MS.toDouble() }
+            val savedAgeDays = c.song.song.inLibrary?.let { (now - it.toEpochMs()) / DAY_MS.toDouble() }
+            val oldLike = c.song.song.liked && (likedAgeDays ?: Double.MAX_VALUE) > STALE_LIKE_DAYS
+            val oldSave = !c.song.song.liked && (savedAgeDays ?: Double.MAX_VALUE) > STALE_SAVE_DAYS
+            c.stale = !heardLately && (oldLike || oldSave)
+        }
+        // a small library, or one imported all at once with no plays yet, keeps everything rather than ending up empty
+        if (out.values.count { !it.stale } < MIN_FRESH_SONGS) out.values.forEach { c ->
+            if (c.stale) {
+                c.stale = false
+                c.weight *= 0.4
             }
-        val inGenreGroups = byGenre.flatMap { it.artists }.toSet()
-        val byArtist = buckets
-            .filter { it !in inGenreGroups }
-            .map { MixGroup(title = it.name, artists = listOf(it)) }
-        // a couple of spare groups, in case one ends up too short to be a mix
-        return (byGenre + byArtist).take(MAX_MIXES + 2)
-    }
-
-    // ---- one mix ---------------------------------------------------------------------------------
-
-    private suspend fun buildMix(
-        index: Int,
-        group: MixGroup,
-        matcher: TrackMatcher?,
-        profile: TasteProfile,
-        hideExplicit: Boolean,
-        used: MutableSet<String>,
-    ): HomeMix? {
-        // your own songs: the newest likes of each artist in the group
-        val ownTracks = group.artists.flatMap { it.tracks.take(OWN_PER_ARTIST) }.take(OWN_PER_MIX)
-        val own = coroutineScope {
-            ownTracks.map { track ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        runCatching { ServiceHomeProvider.toPlayableSongItem(track, ServiceIds.SPOTIFY, matcher) }.getOrNull()
-                    }
-                }
-            }.awaitAll()
-        }.filterNotNull()
-            .filter { usable(it, profile, hideExplicit) && it.id !in used }
-            .distinctBy { it.id }
-
-        // similar songs: the catalog radio of a few of them
-        val seeds = own.filterNot { it.id.startsWith("svc:") }.shuffled().take(RADIO_SEEDS)
-        val radio = coroutineScope {
-            seeds.map { seed ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        CatalogBackend.next(YouTubeQueue.radioWatchEndpoint(seed.id)).getOrNull()?.items.orEmpty()
-                    }
-                }
-            }.awaitAll()
-        }
-        val ownIds = own.mapTo(HashSet()) { it.id }
-        val similarPool = interleave(radio)
-            .filter { usable(it, profile, hideExplicit) && it.id !in ownIds && it.id !in used }
-            .distinctBy { it.id }
-        // mostly songs you haven't played yet, so the mix brings something new
-        val (heard, unheard) = similarPool.partition { it.id in profile.heard }
-        val similar = unheard + heard
-
-        val songs = spread(alternate(own, similar), group)
-        if (songs.size < MIN_SONGS) return null
-        songs.forEach { used += it.id }
-
-        val names = songs.flatMap { song -> song.artists.take(1).map { it.name } }
-            .filter { it.isNotBlank() }
-            .distinctBy { it.normalized() }
-            .take(3)
-        return HomeMix(
-            id = "your_mix_${index}_${group.title.normalized().hashCode()}",
-            title = "Mix ${group.title}",
-            subtitle = names.joinToString(", "),
-            thumbnailUrl = own.firstOrNull()?.thumbnail?.takeIf { it.isNotBlank() } ?: songs.first().thumbnail,
-            songs = songs,
-        )
-    }
-
-    /** your song, a similar one, your song... so the mix feels like you but isn't only what you know */
-    private fun alternate(own: List<SongItem>, similar: List<SongItem>): List<SongItem> = buildList {
-        val a = ArrayDeque(own)
-        val b = ArrayDeque(similar)
-        while (a.isNotEmpty() || b.isNotEmpty()) {
-            a.removeFirstOrNull()?.let(::add)
-            b.removeFirstOrNull()?.let(::add)
-        }
-    }
-
-    /**
-     * caps how many songs any artist gets (a bit more for the artists the mix is built on), keeps the
-     * mix to its length and moves songs so the same artist doesn't play twice in a row when it can help it
-     */
-    private fun spread(songs: List<SongItem>, group: MixGroup): List<SongItem> {
-        val anchors = group.artists.mapTo(HashSet()) { it.name.normalized() }
-        val counts = HashMap<String, Int>()
-        val capped = songs.filter { song ->
-            val artist = song.artists.firstOrNull()?.name?.normalized() ?: return@filter true
-            val cap = if (artist in anchors) MAX_PER_ANCHOR else MAX_PER_ARTIST
-            val count = counts.merge(artist, 1, Int::plus) ?: 1
-            count <= cap
-        }.take(SONGS_PER_MIX)
-
-        val pending = capped.toMutableList()
-        val out = mutableListOf<SongItem>()
-        while (pending.isNotEmpty()) {
-            val last = out.lastOrNull()?.artists?.firstOrNull()?.name?.normalized()
-            val nextIndex = pending.indexOfFirst { it.artists.firstOrNull()?.name?.normalized() != last }
-            out += pending.removeAt(if (nextIndex >= 0) nextIndex else 0)
         }
         return out
     }
 
-    private fun usable(song: SongItem, profile: TasteProfile, hideExplicit: Boolean): Boolean =
-        !song.isVideoSong &&
-            !(hideExplicit && song.explicit) &&
+    private fun usable(song: Song, profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): Boolean =
+        !song.song.isVideo &&
+            !(hideExplicit && song.song.explicit) &&
+            !(hideAi && song.isAiMusic()) &&
             song.id !in profile.avoidSongs &&
             song.artists.none { it.name.normalized() in profile.avoidArtists }
 
-    /** takes from each radio in turn so no single seed fills the mix */
+    // ---- genres ----------------------------------------------------------------------------------
+
+    /** a song's genre from the file when it has one, else its artist's, kept between launches */
+    private suspend fun lookUpGenres(candidates: Map<String, Candidate>) = coroutineScope {
+        candidates.values.forEach { c -> c.genre = c.song.song.genre?.takeIf { it.isNotBlank() } }
+        val byArtist = candidates.values
+            .filter { it.genre == null && it.mainArtist.isNotBlank() }
+            .groupBy { it.mainArtist.normalized() }
+        val ranked = byArtist.entries.sortedByDescending { (_, list) -> list.sumOf { it.weight } }
+
+        val now = System.currentTimeMillis()
+        val toFetch = mutableListOf<String>()
+        ranked.forEach { (key, list) ->
+            val known = prefs.getString(GENRE_PREFIX + key, null)
+            if (known != null) {
+                list.forEach { it.genre = known }
+            } else if (now - prefs.getLong(MISS_PREFIX + key, 0L) > DAY_MS * 7 && toFetch.size < MAX_GENRE_LOOKUPS) {
+                toFetch += key
+            }
+        }
+        val found = toFetch.map { key ->
+            async(Dispatchers.IO) {
+                val name = byArtist[key]?.firstOrNull()?.mainArtist ?: return@async key to null
+                key to gate.withPermit {
+                    withTimeoutOrNull(GENRE_TIMEOUT_MS) { runCatching { ListeningGenres.artistGenre(name) }.getOrNull() }
+                }?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }.awaitAll()
+        prefs.edit {
+            found.forEach { (key, genre) ->
+                if (genre != null) {
+                    putString(GENRE_PREFIX + key, genre)
+                    byArtist[key]?.forEach { it.genre = genre }
+                } else {
+                    putLong(MISS_PREFIX + key, now)
+                }
+            }
+        }
+    }
+
+    /** the genres you've been playing lately weigh their songs up; what's liked but not played counts a little too */
+    private fun addGenreAffinity(candidates: Map<String, Candidate>) {
+        val byGenre = HashMap<String, Double>()
+        candidates.values.forEach { c -> c.genre?.let { byGenre.merge(it.normalized(), c.recent + 0.1 * c.weight, Double::plus) } }
+        val max = byGenre.values.maxOrNull()?.takeIf { it > 0 } ?: return
+        candidates.values.forEach { c -> c.genre?.let { c.weight += GENRE_WEIGHT * (byGenre[it.normalized()] ?: 0.0) / max } }
+    }
+
+    // ---- moods -----------------------------------------------------------------------------------
+
+    /** YouTube Music's own playlists for each mood, read once per build */
+    private suspend fun moodPools(hideExplicit: Boolean): Map<MixMood, MoodPool> = coroutineScope {
+        val tiles = CatalogBackend.moodAndGenres().getOrNull().orEmpty().flatMap(MoodAndGenres::items)
+        if (tiles.isEmpty()) return@coroutineScope emptyMap()
+        MixMood.entries.mapNotNull { mood ->
+            val tile = tiles.firstOrNull { item -> mood.tileWords.any { item.title.lowercase(Locale.ROOT).contains(it) } }
+                ?: return@mapNotNull null
+            async(Dispatchers.IO) {
+                val page = gate.withPermit {
+                    CatalogBackend.browse(tile.endpoint.browseId, tile.endpoint.params).getOrNull()
+                } ?: return@async null
+                val items = page.items.flatMap { it.items }
+                val direct = items.filterIsInstance<SongItem>()
+                val fromPlaylists = items.filterIsInstance<PlaylistItem>().take(POOL_PLAYLISTS).map { playlist ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit { CatalogBackend.playlist(playlist.id).getOrNull()?.songs.orEmpty().take(POOL_SONGS_PER_PLAYLIST) }
+                    }
+                }.awaitAll().flatten()
+                val songs = (direct + fromPlaylists)
+                    .filter { !it.isVideoSong && !(hideExplicit && it.explicit) }
+                    .distinctBy { it.id }
+                if (songs.isEmpty()) return@async null
+                val artists = HashMap<String, Int>()
+                songs.forEach { s -> s.artists.forEach { artists.merge(it.name.normalized(), 1, Int::plus) } }
+                mood to MoodPool(songs, songs.mapTo(HashSet()) { it.id }, artists)
+            }
+        }.awaitAll().filterNotNull().toMap()
+    }
+
+    /** how well one of your songs fits a mood, roughly 0 to 2 */
+    private fun ownFit(c: Candidate, mood: MixMood, pool: MoodPool?): Double {
+        val title = c.song.title
+        var fit = GENRE_FIT * mood.genreFit(c.genre) + TITLE_FIT * mood.titleFit(title)
+        if (pool != null) {
+            if (c.song.id in pool.ids) fit += POOL_FIT
+            fit += ARTIST_POOL_FIT * min(1.0, (pool.artists[c.mainArtist.normalized()] ?: 0) / 2.0)
+        }
+        mood.opposite?.let { fit -= 0.3 * it.titleFit(title) }
+        return fit
+    }
+
+    /** your songs for one mood: the heaviest ones that fit it best, two per artist at most */
+    private fun pickOwn(
+        mood: MixMood,
+        eligible: List<Candidate>,
+        fits: Map<Candidate, Map<MixMood, Double>>,
+        used: Set<String>,
+    ): List<MediaMetadata> {
+        val perArtist = HashMap<String, Int>()
+        return eligible
+            .filter { it.song.id !in used }
+            .map { c ->
+                val all = fits[c].orEmpty()
+                val fit = all[mood] ?: 0.0
+                val best = all.values.maxOrNull()?.takeIf { it > 0 } ?: fit
+                // a song that fits another mood better leans to that one
+                c to c.weight * fit * (fit / best)
+            }
+            .sortedByDescending { it.second }
+            .take(OWN_TARGET * 3)
+            // a little shuffle among the strongest so the mixes aren't the same every day
+            .map { (c, score) -> c to score * (0.85 + Random.nextDouble() * 0.3) }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .filter { c ->
+                val count = perArtist.merge(c.mainArtist.normalized(), 1, Int::plus) ?: 1
+                count <= MAX_PER_ARTIST
+            }
+            .take(OWN_TARGET)
+            .map { it.song.toMediaMetadata() }
+    }
+
+    /** songs you may not have: the radio of the mix's own songs and the mood's playlists, kept close to your taste */
+    private suspend fun similarSongs(
+        mood: MixMood,
+        own: List<MediaMetadata>,
+        pool: MoodPool?,
+        artistGenres: Map<String, String>,
+        candidates: Map<String, Candidate>,
+        profile: TasteProfile,
+        hideExplicit: Boolean,
+        hideAi: Boolean,
+        used: Set<String>,
+    ): List<MediaMetadata> = coroutineScope {
+        if (!CatalogBackend.isAvailable.value) return@coroutineScope emptyList()
+        val seeds = own.filter { it.localUri == null && !it.id.startsWith("svc:") }.take(RADIO_SEEDS)
+        val radio = seeds.map { seed ->
+            async(Dispatchers.IO) {
+                gate.withPermit { CatalogBackend.next(YouTubeQueue.radioWatchEndpoint(seed.id)).getOrNull()?.items.orEmpty() }
+            }
+        }.awaitAll()
+        val radioIds = radio.flatten().mapTo(HashSet()) { it.id }
+
+        val yourArtists = HashMap<String, Double>()
+        candidates.values.forEach { yourArtists.merge(it.mainArtist.normalized(), it.weight, Double::plus) }
+        val maxArtist = yourArtists.values.maxOrNull()?.takeIf { it > 0 } ?: 1.0
+        val ownIds = own.mapTo(HashSet()) { it.id }
+
+        val scored = (interleave(radio) + pool?.songs.orEmpty().shuffled())
+            .asSequence()
+            .distinctBy { it.id }
+            .filter { s ->
+                s.id !in ownIds && s.id !in used && s.id !in candidates && !s.isVideoSong &&
+                    !(hideExplicit && s.explicit) && !(hideAi && s.isAiMusic()) &&
+                    s.id !in profile.avoidSongs && s.artists.none { it.name.normalized() in profile.avoidArtists }
+            }
+            .map { s ->
+                val artist = s.artists.firstOrNull()?.name?.normalized().orEmpty()
+                var fit = 0.0
+                if (pool != null && s.id in pool.ids) fit += POOL_FIT
+                if (s.id in radioIds) fit += 0.3
+                fit += GENRE_FIT * mood.genreFit(artistGenres[artist])
+                fit += TITLE_FIT * mood.titleFit(s.title)
+                if (pool != null) fit += ARTIST_POOL_FIT * min(1.0, (pool.artists[artist] ?: 0) / 2.0)
+                mood.opposite?.let { fit -= 0.3 * it.titleFit(s.title) }
+                // close to what you listen to, and mostly songs you haven't played yet
+                fit += 0.5 * (yourArtists[artist] ?: 0.0) / maxArtist
+                if (s.id !in profile.heard) fit += 0.2
+                s to fit
+            }
+            .filter { it.second >= MIN_SIMILAR_FIT }
+            .sortedByDescending { it.second }
+            .toList()
+
+        // a mood you have few songs for leans more on the catalog so it still makes a mix
+        val target = (MIX_LENGTH - own.size).coerceIn(SIMILAR_MIN, MIX_LENGTH)
+        val perArtist = HashMap<String, Int>()
+        own.forEach { m -> m.artists.firstOrNull()?.name?.normalized()?.let { perArtist.merge(it, 1, Int::plus) } }
+        scored.map { it.first }
+            .filter { s ->
+                val artist = s.artists.firstOrNull()?.name?.normalized() ?: return@filter true
+                val count = perArtist.merge(artist, 1, Int::plus) ?: 1
+                count <= MAX_PER_ARTIST
+            }
+            .take(target)
+            .map { it.toMediaMetadata() }
+    }
+
+    /**
+     * two of your songs, then a similar one, so your songs weigh more but the mix still brings something
+     * new; then moved around so the same artist doesn't play twice in a row when that can be helped
+     */
+    private fun arrange(own: List<MediaMetadata>, similar: List<MediaMetadata>): List<MediaMetadata> {
+        val a = ArrayDeque(own)
+        val b = ArrayDeque(similar)
+        val merged = buildList {
+            while (a.isNotEmpty() || b.isNotEmpty()) {
+                repeat(2) { a.removeFirstOrNull()?.let(::add) }
+                b.removeFirstOrNull()?.let(::add)
+            }
+        }.distinctBy { it.id }.take(MIX_LENGTH)
+
+        val pending = merged.toMutableList()
+        val out = mutableListOf<MediaMetadata>()
+        while (pending.isNotEmpty()) {
+            val last = out.lastOrNull()?.artists?.firstOrNull()?.name?.normalized()
+            val next = pending.indexOfFirst { it.artists.firstOrNull()?.name?.normalized() != last }
+            out += pending.removeAt(if (next >= 0) next else 0)
+        }
+        return out
+    }
+
+    /** takes from each radio in turn so no single song's radio fills the mix */
     private fun interleave(lists: List<List<SongItem>>): List<SongItem> = buildList {
         val max = lists.maxOfOrNull { it.size } ?: 0
         for (i in 0 until max) lists.forEach { list -> list.getOrNull(i)?.let(::add) }
     }
 
-    private fun mainArtist(track: IntegrationTrack): String =
-        track.artist.split(",", "&", " feat.", " ft.", " x ").firstOrNull()?.trim().orEmpty()
-
     private fun String.normalized(): String = trim().lowercase(Locale.ROOT)
 
-    private fun String.titleCase(): String =
-        split(" ").joinToString(" ") { word -> word.replaceFirstChar { it.titlecase(Locale.ROOT) } }
+    private fun LocalDateTime.toEpochMs(): Long = atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
-    private fun java.time.LocalDateTime.toEpochMs(): Long =
-        atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    // ---- saved form ------------------------------------------------------------------------------
+
+    @Serializable
+    private data class SavedMixes(val builtAt: Long, val mixes: List<SavedMix>)
+
+    @Serializable
+    private data class SavedArtist(val id: String? = null, val name: String)
+
+    @Serializable
+    private data class SavedSong(
+        val id: String,
+        val title: String,
+        val artists: List<SavedArtist>,
+        val duration: Int = -1,
+        val thumbnailUrl: String? = null,
+        val albumId: String? = null,
+        val albumTitle: String? = null,
+        val explicit: Boolean = false,
+        val musicVideoType: String? = null,
+        val localUri: String? = null,
+    ) {
+        fun toMediaMetadata() = MediaMetadata(
+            id = id,
+            title = title,
+            artists = artists.map { MediaMetadata.Artist(it.id, it.name) },
+            duration = duration,
+            thumbnailUrl = thumbnailUrl,
+            album = albumId?.let { MediaMetadata.Album(it, albumTitle.orEmpty()) },
+            explicit = explicit,
+            musicVideoType = musicVideoType,
+            localUri = localUri,
+        )
+
+        companion object {
+            fun of(m: MediaMetadata) = SavedSong(
+                id = m.id,
+                title = m.title,
+                artists = m.artists.map { SavedArtist(it.id, it.name) },
+                duration = m.duration,
+                thumbnailUrl = m.thumbnailUrl,
+                albumId = m.album?.id,
+                albumTitle = m.album?.title,
+                explicit = m.explicit,
+                musicVideoType = m.musicVideoType,
+                localUri = m.localUri,
+            )
+        }
+    }
+
+    @Serializable
+    private data class SavedMix(
+        val id: String,
+        val mood: String,
+        val subtitle: String,
+        val thumbnailUrl: String? = null,
+        val songs: List<SavedSong>,
+    ) {
+        fun toHomeMix(): HomeMix? {
+            val mood = MixMood.entries.firstOrNull { it.key == mood } ?: return null
+            return HomeMix(id, mood, subtitle, thumbnailUrl, songs.map { it.toMediaMetadata() })
+        }
+
+        companion object {
+            fun of(mix: HomeMix) = SavedMix(mix.id, mix.mood.key, mix.subtitle, mix.thumbnailUrl, mix.songs.map(SavedSong::of))
+        }
+    }
 
     private companion object {
-        /** a test run: only three mixes */
-        const val MAX_MIXES = 3
-        const val MAX_ARTISTS = 18
-        const val ARTISTS_PER_GROUP = 4
-        const val OWN_PER_ARTIST = 4
-        const val OWN_PER_MIX = 12
-        const val RADIO_SEEDS = 3
-        const val SONGS_PER_MIX = 25
-        const val MIN_SONGS = 8
-        const val MAX_PER_ANCHOR = 3
+        // how much each thing you do counts towards a song's weight
+        const val LIKED_WEIGHT = 3.0
+        const val LIBRARY_WEIGHT = 1.2
+        const val PLAYLIST_WEIGHT = 0.8
+        const val ARTIST_WEIGHT = 1.5
+        const val GENRE_WEIGHT = 1.0
+
+        // how a mood is told apart
+        const val GENRE_FIT = 0.5
+        const val TITLE_FIT = 0.25
+        const val POOL_FIT = 0.8
+        const val ARTIST_POOL_FIT = 0.35
+        const val MIN_FIT = 0.3
+        const val MIN_SIMILAR_FIT = 0.45
+
+        // the size of the mixes
+        const val MIX_LENGTH = 25
+        const val OWN_TARGET = 16
+        const val SIMILAR_MIN = 8
+        const val MIN_SONGS = 10
         const val MAX_PER_ARTIST = 2
-        const val LISTEN_WINDOW_DAYS = 90L
-        const val RECENT_LIKE_DAYS = 180.0
-        const val GENRE_TIMEOUT_MS = 8_000L
+        const val RADIO_SEEDS = 3
+        const val POOL_PLAYLISTS = 2
+        const val POOL_SONGS_PER_PLAYLIST = 80
+
+        // how far back to look
+        const val MAX_LIKED = 1500
+        const val MAX_LIBRARY = 1500
+        const val RECENT_PLAYLISTS = 8
+        const val PLAYLIST_SONGS = 200
+        const val LISTEN_DAYS = 90L
+        const val STALE_LIKE_DAYS = 540.0
+        const val STALE_SAVE_DAYS = 365.0
+        const val MIN_FRESH_SONGS = 80
+
+        const val MAX_GENRE_LOOKUPS = 60
+        const val GENRE_TIMEOUT_MS = 6_000L
+        const val GENRE_PREFIX = "genre_"
+        const val MISS_PREFIX = "genre_miss_"
         const val DAY_MS = 86_400_000L
     }
 }
