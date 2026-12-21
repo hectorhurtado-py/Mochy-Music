@@ -127,6 +127,27 @@ fun YouTubeArtistMenu(
                                 )
                             )
                         }
+                        // a mix made from this artist: their top songs and radio with your own songs closest to them; the menu opens
+                        // above every page, so it goes through the app's navigation
+                        com.mochyy.mochymusic.ui.screens.settings.modules.LocalModuleNavController.current?.let { nav ->
+                            add(
+                                NewAction(
+                                    icon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.shuffle),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(28.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    },
+                                    text = stringResource(R.string.mix_from_artist),
+                                    onClick = {
+                                        onDismiss()
+                                        nav.navigate("seed_mix/artist/${android.net.Uri.encode(artist.id)}?name=${android.net.Uri.encode(artist.title)}")
+                                    }
+                                )
+                            )
+                        }
                     }
 
                     add(

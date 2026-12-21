@@ -92,7 +92,9 @@ fun YouTubeSongMenu(
     song: SongItem,
     navController: NavController,
     onDismiss: () -> Unit,
-    onHistoryRemoved: () -> Unit = {}
+    onHistoryRemoved: () -> Unit = {},
+    // set where the song sits in one of your mixes: the menu then offers to keep it out of them
+    onRemoveFromMixes: (() -> Unit)? = null,
 ) {
     val roomSuggest = com.mochyy.mochymusic.ui.screens.together.rememberRoomSuggest(
         id = song.id,
@@ -370,6 +372,38 @@ fun YouTubeSongMenu(
                             }
                         )
                     } else null,
+                    // a mix made from this song: its radio with your own songs closest to it
+                    Material3MenuItemData(
+                        title = { Text(text = stringResource(R.string.mix_from_song)) },
+                        description = { Text(text = stringResource(R.string.mix_from_song_desc)) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.shuffle),
+                                contentDescription = null,
+                            )
+                        },
+                        onClick = {
+                            onDismiss()
+                            navController.navigate(
+                                "seed_mix/song/${android.net.Uri.encode(song.id)}?name=${android.net.Uri.encode(song.title)}"
+                            )
+                        }
+                    ),
+                    onRemoveFromMixes?.let { remove ->
+                        Material3MenuItemData(
+                            title = { Text(text = stringResource(R.string.mix_not_in_mixes)) },
+                            description = { Text(text = stringResource(R.string.mix_not_in_mixes_desc)) },
+                            icon = {
+                                Icon(
+                                    painter = painterResource(R.drawable.thumb_down),
+                                    contentDescription = null,
+                                )
+                            },
+                            onClick = {
+                                remove()
+                            }
+                        )
+                    },
                     if (true) {
                         Material3MenuItemData(
                             title = { Text(text = stringResource(R.string.add_to_queue)) },

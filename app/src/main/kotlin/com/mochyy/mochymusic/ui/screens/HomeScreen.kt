@@ -2156,12 +2156,36 @@ private fun MixCover(
             .fillMaxSize()
             .combinedClickable(onClick = onOpen, onLongClick = onShuffle),
     ) {
-        AsyncImage(
-            model = mix.thumbnailUrl,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
+        // four different covers from the mix in a square when it has them, otherwise its first one; small copies,
+        // since the full size art made Home slower to scroll
+        val covers = remember(mix) {
+            mix.songs.mapNotNull { it.thumbnailUrl?.takeIf(String::isNotBlank) }
+                .distinctBy { url -> url.substringBefore('=').substringBefore('?') }
+                .take(4)
+        }
+        if (covers.size == 4) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                covers.chunked(2).forEach { pair ->
+                    Row(modifier = Modifier.weight(1f)) {
+                        pair.forEach { url ->
+                            AsyncImage(
+                                model = url.resize(MIX_ART_SIZE / 2, MIX_ART_SIZE / 2),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.weight(1f).fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            AsyncImage(
+                model = mix.thumbnailUrl?.resize(MIX_ART_SIZE, MIX_ART_SIZE),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()

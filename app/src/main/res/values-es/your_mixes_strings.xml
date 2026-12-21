@@ -18,4 +18,12 @@
     <string name="mix_weekly_suffix">semanal</string>
     <string name="mix_saved_weekly">«%1$s» guardado: tendrá canciones nuevas cada semana</string>
     <string name="mix_search">Buscar en %1$s</string>
+    <string name="mix_from_song">Crear mix con esta canción</string>
+    <string name="mix_from_song_desc">Su radio mezclada con tus canciones más parecidas</string>
+    <string name="mix_from_artist">Crear mix</string>
+    <string name="mix_seed_building">Creando tu mix…</string>
+    <string name="mix_seed_failed">Ahora no se ha podido crear un mix con esto</string>
+    <string name="mix_not_in_mixes">No la pongas en mis mixes</string>
+    <string name="mix_not_in_mixes_desc">No volverá a salir en tus mixes</string>
+    <string name="mix_song_excluded">«%1$s» no volverá a salir en tus mixes</string>
 </resources>

@@ -482,6 +482,33 @@ fun NavGraphBuilder.navigationBuilder(
         )
     }
 
+    // a mix made from a song's or an artist's menu, built when its page opens
+    coverSourceComposable(
+        route = "seed_mix/{kind}/{seedId}?name={name}",
+        arguments = listOf(
+            navArgument("kind") { type = NavType.StringType },
+            navArgument("seedId") { type = NavType.StringType },
+            navArgument("name") {
+                type = NavType.StringType
+                defaultValue = ""
+            },
+        ),
+    ) { backStackEntry ->
+        val kind = com.mochyy.mochymusic.viewmodels.MixSeedKind.of(backStackEntry.arguments?.getString("kind")) ?: return@coverSourceComposable
+        val seedId = backStackEntry.arguments?.getString("seedId") ?: return@coverSourceComposable
+        val name = backStackEntry.arguments?.getString("name").orEmpty()
+        val homeEntry = remember(backStackEntry) {
+            runCatching { navController.getBackStackEntry(Screens.Home.route) }.getOrNull()
+        }
+        val homeViewModel: HomeViewModel = if (homeEntry != null) hiltViewModel(homeEntry) else hiltViewModel()
+        androidx.compose.runtime.LaunchedEffect(kind, seedId) { homeViewModel.buildSeedMix(kind, seedId, name) }
+        MixDetailScreen(
+            navController = navController,
+            mixId = com.mochyy.mochymusic.viewmodels.seedMixId(kind, seedId),
+            homeViewModel = homeViewModel,
+        )
+    }
+
     coverSourceComposable("history") {
         HistoryScreen(navController = navController)
     }

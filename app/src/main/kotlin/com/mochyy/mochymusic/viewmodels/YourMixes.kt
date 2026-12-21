@@ -18,6 +18,7 @@ import com.mochyy.mochymusic.playback.queues.YouTubeQueue
 import com.mochyy.mochymusic.utils.ListeningGenres
 import com.mochyy.mochymusic.utils.isAiMusic
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -147,6 +148,9 @@ internal const val YOUR_MIXES_MAX_AGE_MS = 6 * 60 * 60 * 1000L
 /** how often a mix kept as a weekly playlist gets new songs */
 internal const val LIVE_MIX_EVERY_MS = 7 * 24 * 60 * 60 * 1000L
 
+/** how long a build that nobody asked for waits after Home opens */
+internal const val MIX_BUILD_DELAY_MS = 4_000L
+
 /** one of the "Your mixes" cards on Home */
 data class HomeMix(
     val id: String,
@@ -167,6 +171,29 @@ class BuiltMixes(val moods: List<HomeMix>, val styles: List<HomeMix>)
 
 /** a mix kept in the library that gets the mix's newest songs every week */
 data class LiveMix(val playlistId: String, val refreshedAt: Long)
+
+/** what a mix made from a menu grows from: one song, or one artist */
+enum class MixSeedKind(val key: String) {
+    SONG("song"),
+    ARTIST("artist"),
+    ;
+
+    companion object {
+        fun of(key: String?): MixSeedKind? = entries.firstOrNull { it.key == key }
+    }
+}
+
+/** the id of the mix made from a song or an artist, the same each time so it opens the same page */
+fun seedMixId(kind: MixSeedKind, id: String): String = "seed_${kind.key}_$id"
+
+// one thread at background priority for building mixes: the sorting and matching then never take the CPU away from
+// scrolling or opening a page, which is what made Home stutter while they were being made
+private val MixBuildDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+    Thread({
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        task.run()
+    }, "your-mixes").apply { isDaemon = true }
+}.asCoroutineDispatcher()
 
 /**
  * builds Home's six mood mixes (happy, energy, chill, melancholy, party, romantic) out of Mochy's own
@@ -209,9 +236,9 @@ class YourMixesBuilder(
         }.getOrNull()
     }
 
-    private fun save(built: BuiltMixes) {
+    fun save(built: BuiltMixes, builtAt: Long = System.currentTimeMillis()) {
         runCatching {
-            val saved = SavedMixes(System.currentTimeMillis(), built.moods.map { SavedMix.of(it) }, built.styles.map { SavedMix.of(it) })
+            val saved = SavedMixes(builtAt, built.moods.map { SavedMix.of(it) }, built.styles.map { SavedMix.of(it) })
             cacheFile.writeText(json.encodeToString(saved))
         }
     }
@@ -249,9 +276,21 @@ class YourMixesBuilder(
         prefs.edit { putStringSet(LIVE_KEY, live.entries.mapTo(HashSet()) { "${it.key}|${it.value.playlistId}|${it.value.refreshedAt}" }) }
     }
 
+    // ---- songs you took out of your mixes ------------------------------------------------------------
+
+    private val excluded: MutableSet<String> by lazy {
+        java.util.Collections.synchronizedSet(HashSet(prefs.getStringSet(EXCLUDED_KEY, emptySet()).orEmpty()))
+    }
+
+    /** keeps a song out of every mix from now on; the mixes already built drop it in the view model */
+    fun exclude(songId: String) {
+        excluded += songId
+        prefs.edit { putStringSet(EXCLUDED_KEY, HashSet(excluded)) }
+    }
+
     // ---- build -----------------------------------------------------------------------------------
 
-    suspend fun build(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): BuiltMixes = withContext(Dispatchers.IO) {
+    suspend fun build(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): BuiltMixes = withContext(MixBuildDispatcher) {
         val candidates = tasteCandidates(profile, hideExplicit, hideAi)
         if (candidates.isEmpty()) return@withContext BuiltMixes(emptyList(), emptyList())
 
@@ -410,15 +449,133 @@ class YourMixesBuilder(
     }
 
     private fun songAllowed(s: SongItem, profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): Boolean =
-        !s.isVideoSong && !(hideExplicit && s.explicit) && !(hideAi && s.isAiMusic()) &&
+        s.id !in excluded && !s.isVideoSong && !(hideExplicit && s.explicit) && !(hideAi && s.isAiMusic()) &&
             s.id !in profile.avoidSongs && s.artists.none { it.name.normalized() in profile.avoidArtists }
+
+    // ---- a mix from one song or one artist -----------------------------------------------------------
+
+    /**
+     * a mix grown from one song or one artist, opened from their menu: the catalog's radio of it, with the
+     * songs of yours that are closest to it (the same artist, the artists on that radio, the same genre)
+     * mixed in. null when there's nothing to make it from, e.g. offline
+     */
+    suspend fun seedMix(
+        kind: MixSeedKind,
+        id: String,
+        name: String,
+        profile: TasteProfile,
+        hideExplicit: Boolean,
+        hideAi: Boolean,
+    ): HomeMix? = withContext(MixBuildDispatcher) {
+        if (!CatalogBackend.isAvailable.value) return@withContext null
+        val candidates = tasteCandidates(profile, hideExplicit, hideAi)
+        // only the genres already known: looking new ones up would keep the page waiting
+        lookUpGenres(candidates, fetch = false)
+        val artistGenres = candidates.values.filter { it.genre != null }.associate { it.mainArtist.normalized() to it.genre!! }
+
+        // what the catalog has: the song's radio, or the artist's top songs and their radio
+        val top: List<SongItem>
+        val radio: List<List<SongItem>>
+        when (kind) {
+            MixSeedKind.SONG -> {
+                top = emptyList()
+                radio = listOfNotNull(
+                    gate.withPermit { CatalogBackend.next(YouTubeQueue.radioWatchEndpoint(id)).getOrNull()?.items },
+                )
+            }
+            MixSeedKind.ARTIST -> {
+                val page = runCatching { CatalogBackend.artist(id).getOrNull() }.getOrNull()
+                top = page?.sections.orEmpty().flatMap { it.items }.filterIsInstance<SongItem>()
+                    .filter { songAllowed(it, profile, hideExplicit, hideAi) }
+                    .distinctBy { it.id }
+                    .take(ARTIST_MIX_OWN)
+                radio = coroutineScope {
+                    top.take(2).map { seed ->
+                        async(Dispatchers.IO) {
+                            gate.withPermit { CatalogBackend.next(YouTubeQueue.radioWatchEndpoint(seed.id)).getOrNull()?.items.orEmpty() }
+                        }
+                    }.awaitAll()
+                }
+            }
+        }
+        val catalog = interleave(radio)
+        val seedSong = if (kind == MixSeedKind.SONG) {
+            candidates[id]?.song?.toMediaMetadata()
+                ?: catalog.firstOrNull { it.id == id }?.toMediaMetadata()
+                ?: runCatching { database.song(id).first()?.toMediaMetadata() }.getOrNull()
+        } else {
+            null
+        }
+        val seedArtist = when (kind) {
+            MixSeedKind.SONG -> seedSong?.artists?.firstOrNull()?.name?.normalized()
+            MixSeedKind.ARTIST -> name.normalized()
+        }.orEmpty()
+        if (catalog.isEmpty() && candidates.values.none { it.mainArtist.normalized() == seedArtist }) return@withContext null
+
+        val seedGenre = artistGenres[seedArtist]?.normalized()
+        val radioArtists = catalog.mapNotNull { it.artists.firstOrNull()?.name?.normalized() }.toSet()
+        val anchorCap = if (kind == MixSeedKind.ARTIST) ARTIST_MIX_OWN else MAX_PER_ARTIST
+
+        // your songs closest to the seed: its own artist first, then the radio's artists, then its genre
+        val perArtist = HashMap<String, Int>()
+        val own = candidates.values
+            .filter { !it.stale && it.song.id != id }
+            .mapNotNull { c ->
+                val artist = c.mainArtist.normalized()
+                val closeness = when {
+                    artist == seedArtist -> 1.0
+                    artist in radioArtists -> 0.8
+                    seedGenre != null && c.genre?.normalized() == seedGenre -> 0.5
+                    else -> return@mapNotNull null
+                }
+                c to c.weight * closeness * (0.85 + Random.nextDouble() * 0.3)
+            }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .filter { c ->
+                val artist = c.mainArtist.normalized()
+                val cap = if (artist == seedArtist) anchorCap else MAX_PER_ARTIST
+                (perArtist.merge(artist, 1, Int::plus) ?: 1) <= cap
+            }
+            .take(SEED_OWN)
+            .map { it.song.toMediaMetadata() }
+
+        val taken = own.mapTo(HashSet()) { it.id }
+        seedSong?.let { taken += it.id }
+        val similar = (top + catalog)
+            .asSequence()
+            .distinctBy { it.id }
+            .filter { it.id !in taken && songAllowed(it, profile, hideExplicit, hideAi) }
+            .filter { s ->
+                val artist = s.artists.firstOrNull()?.name?.normalized() ?: return@filter true
+                val cap = if (artist == seedArtist) anchorCap else MAX_PER_ARTIST
+                (perArtist.merge(artist, 1, Int::plus) ?: 1) <= cap
+            }
+            .take(MIX_LENGTH - own.size - (if (seedSong != null) 1 else 0))
+            .map { it.toMediaMetadata() }
+            .toList()
+
+        val arranged = arrange(own, similar)
+        val songs = (listOfNotNull(seedSong) + arranged).distinctBy { it.id }.take(MIX_LENGTH)
+        if (songs.size < MIN_SONGS) return@withContext null
+        HomeMix(
+            id = seedMixId(kind, id),
+            mood = null,
+            styleName = name,
+            color = STYLE_COLORS[(id.hashCode() and Int.MAX_VALUE) % STYLE_COLORS.size],
+            subtitle = topArtists(songs),
+            thumbnailUrl = seedSong?.thumbnailUrl ?: top.firstOrNull()?.thumbnail ?: songs.first().thumbnailUrl,
+            songs = songs,
+        )
+    }
 
     // ---- what you like and listen to ---------------------------------------------------------------
 
     private suspend fun tasteCandidates(profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): Map<String, Candidate> {
         val now = System.currentTimeMillis()
         val liked = runCatching { database.recentLikedSongs(MAX_LIKED) }.getOrDefault(emptyList())
-        val library = runCatching { database.songsByCreateDateAsc().first().takeLast(MAX_LIBRARY) }.getOrDefault(emptyList())
+        // only the newest part of the library: reading all of it, artists and albums included, was the heaviest step of a build
+        val library = runCatching { database.recentLibrarySongs(MAX_LIBRARY) }.getOrDefault(emptyList())
         val events = runCatching { database.eventsSince(now - DAY_MS * LISTEN_DAYS) }.getOrDefault(emptyList())
         val playlists = runCatching { database.recentlyPlayedPlaylists(RECENT_PLAYLISTS).first() }.getOrDefault(emptyList())
         val playlistSongs = playlists.mapIndexed { rank, playlist ->
@@ -479,7 +636,7 @@ class YourMixesBuilder(
     }
 
     private fun usable(song: Song, profile: TasteProfile, hideExplicit: Boolean, hideAi: Boolean): Boolean =
-        !song.song.isVideo &&
+        song.id !in excluded && !song.song.isVideo &&
             !(hideExplicit && song.song.explicit) &&
             !(hideAi && song.isAiMusic()) &&
             song.id !in profile.avoidSongs &&
@@ -488,7 +645,7 @@ class YourMixesBuilder(
     // ---- genres ----------------------------------------------------------------------------------
 
     /** a song's genre from the file when it has one, else its artist's, kept between launches */
-    private suspend fun lookUpGenres(candidates: Map<String, Candidate>) = coroutineScope {
+    private suspend fun lookUpGenres(candidates: Map<String, Candidate>, fetch: Boolean = true) = coroutineScope {
         candidates.values.forEach { c -> c.genre = c.song.song.genre?.takeIf { it.isNotBlank() } }
         val byArtist = candidates.values
             .filter { it.genre == null && it.mainArtist.isNotBlank() }
@@ -501,7 +658,7 @@ class YourMixesBuilder(
             val known = prefs.getString(GENRE_PREFIX + key, null)
             if (known != null) {
                 list.forEach { it.genre = known }
-            } else if (now - prefs.getLong(MISS_PREFIX + key, 0L) > DAY_MS * 7 && toFetch.size < MAX_GENRE_LOOKUPS) {
+            } else if (fetch && now - prefs.getLong(MISS_PREFIX + key, 0L) > DAY_MS * 7 && toFetch.size < MAX_GENRE_LOOKUPS) {
                 toFetch += key
             }
         }
@@ -828,6 +985,8 @@ class YourMixesBuilder(
         const val MISS_PREFIX = "genre_miss_"
         const val DAY_MS = 86_400_000L
         const val SAVED_KEY = "saved_mixes"
+        const val EXCLUDED_KEY = "excluded_songs"
+        const val SEED_OWN = 8
         const val LIVE_KEY = "live_mixes"
 
         // the style and artist mixes

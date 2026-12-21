@@ -971,6 +971,8 @@ class MainActivity : ComponentActivity() {
                     com.mochyy.mochymusic.ui.component.LocalBlurQuality provides blurQuality,
                     com.mochyy.mochymusic.ui.screens.profiles.LocalProfileSheet provides profileSheet,
                     com.mochyy.mochymusic.ui.screens.profiles.LocalProfileQuickPopup provides profileQuickPopup,
+                    // menus open in the sheet host above the pages, so it gets the app's navigation too (a menu's "mix from this artist" opens a page)
+                    com.mochyy.mochymusic.ui.screens.settings.modules.LocalModuleNavController provides navController,
                 ) {
                     Box(Modifier.fillMaxSize()) {
                     ArtworkColorProvider(themeColorState) {

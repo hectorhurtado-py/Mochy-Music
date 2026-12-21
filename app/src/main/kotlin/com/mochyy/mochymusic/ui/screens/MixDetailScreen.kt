@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
@@ -60,6 +61,7 @@ import com.mochyy.mochymusic.ui.screens.playlist.GeneratedNoResults
 import com.mochyy.mochymusic.ui.screens.playlist.GeneratedPlaylistPage
 import com.mochyy.mochymusic.ui.screens.playlist.generatedStats
 import com.mochyy.mochymusic.ui.utils.backToMain
+import com.mochyy.mochymusic.ui.utils.resize
 import com.mochyy.mochymusic.utils.makeTimeString
 import com.mochyy.mochymusic.viewmodels.HomeMix
 import com.mochyy.mochymusic.viewmodels.HomeViewModel
@@ -81,13 +83,27 @@ fun MixDetailScreen(
     val styleMixes by homeViewModel.styleMixes.collectAsState()
     val savedKeys by homeViewModel.savedMixKeys.collectAsState()
     val liveIds by homeViewModel.liveMixIds.collectAsState()
-    val mix = remember(moodMixes, styleMixes, mixId) {
-        moodMixes.orEmpty().firstOrNull { it.id == mixId } ?: styleMixes.orEmpty().firstOrNull { it.id == mixId }
+    val seedMixes by homeViewModel.seedMixes.collectAsState()
+    val seedFailed by homeViewModel.seedMixFailed.collectAsState()
+    val mix = remember(moodMixes, styleMixes, seedMixes, mixId) {
+        moodMixes.orEmpty().firstOrNull { it.id == mixId }
+            ?: styleMixes.orEmpty().firstOrNull { it.id == mixId }
+            ?: seedMixes[mixId]
     }
+    val isSeedMix = mixId.startsWith("seed_")
 
-    // the mix can be gone after the app was closed in the background and Home hasn't loaded it again yet
     if (mix == null) {
-        LaunchedEffect(Unit) { navController.navigateUp() }
+        val context = LocalContext.current
+        if (isSeedMix && mixId !in seedFailed) {
+            // a mix from a song or an artist is still being made
+            MixLoading(onBack = { navController.navigateUp() })
+        } else {
+            // it couldn't be made, or the app was closed in the background and Home hasn't loaded its mixes again yet
+            LaunchedEffect(Unit) {
+                if (isSeedMix) TopToaster.show(text = context.getString(R.string.mix_seed_failed), iconRes = R.drawable.radio)
+                navController.navigateUp()
+            }
+        }
         return
     }
 
@@ -139,13 +155,19 @@ fun MixDetailScreen(
 
     // a song of your library gets the library's menu, one from the catalog the catalog's, as everywhere else
     fun showMenu(song: MediaMetadata) {
+        // the usual menu with one more line: "not in my mixes"
+        val removeFromMixes = {
+            menuState.dismiss()
+            homeViewModel.excludeFromMixes(song.id)
+            TopToaster.show(text = context.getString(R.string.mix_song_excluded, song.title), thumbnail = song.thumbnailUrl, iconRes = R.drawable.thumb_down)
+        }
         coroutineScope.launch {
             val local = database.song(song.id).first()
             menuState.show {
                 if (local != null) {
-                    SongMenu(originalSong = local, navController = navController, onDismiss = menuState::dismiss)
+                    SongMenu(originalSong = local, navController = navController, onDismiss = menuState::dismiss, onRemoveFromMixes = removeFromMixes)
                 } else {
-                    YouTubeSongMenu(song = song.toSongItem(), navController = navController, onDismiss = menuState::dismiss)
+                    YouTubeSongMenu(song = song.toSongItem(), navController = navController, onDismiss = menuState::dismiss, onRemoveFromMixes = removeFromMixes)
                 }
             }
         }
@@ -153,7 +175,8 @@ fun MixDetailScreen(
 
     GeneratedPlaylistPage(
         title = title,
-        coverUrl = mix.thumbnailUrl ?: songs.firstOrNull()?.thumbnailUrl,
+        // a small copy is enough for the page's colour, the full size one only made opening slower
+        coverUrl = (mix.thumbnailUrl ?: songs.firstOrNull()?.thumbnailUrl)?.resize(MIX_ART_SIZE, MIX_ART_SIZE),
         stats = generatedStats(songs.size, totalSeconds),
         lazyListState = lazyListState,
         contentPadding = LocalPlayerAwareWindowInsets.current.only(WindowInsetsSides.Bottom)
@@ -174,6 +197,8 @@ fun MixDetailScreen(
                 MixPageMenu(
                     saved = saved,
                     weekly = weekly,
+                    // a mix from a song or an artist isn't made again on its own, so there's nothing to renew it with
+                    canRenew = !isSeedMix,
                     onQueue = {
                         menuState.dismiss()
                         playerConnection.addToQueue(songs.map { it.toMediaItem() })
@@ -200,9 +225,10 @@ fun MixDetailScreen(
             contentType = { _, _ -> "track" },
         ) { position, (index, song) ->
             val active = song.id == mediaMetadata?.id
+            val songItem = remember(song) { song.toSongItem() }
             SongSwipeBox(
                 modifier = Modifier.animateItem(),
-                library = { librarySwipeAction(song.toSongItem()) },
+                library = { librarySwipeAction(songItem) },
                 queue = { queueSwipeAction { song.toMediaItem() } },
             ) {
                 PlaylistTrackRow(
@@ -257,22 +283,27 @@ fun MixDetailScreen(
 private fun MixPageMenu(
     saved: Boolean,
     weekly: Boolean,
+    canRenew: Boolean,
     onQueue: () -> Unit,
     onSave: () -> Unit,
     onSaveWeekly: () -> Unit,
 ) {
     NewActionGrid(
-        actions = listOf(
+        actions = listOfNotNull(
             NewAction(
                 icon = { Icon(painterResource(if (saved) R.drawable.check else R.drawable.playlist_add), contentDescription = null, modifier = Modifier.size(28.dp)) },
                 text = stringResource(if (saved) R.string.mix_already_saved else R.string.mix_save_to_library),
                 onClick = { if (!saved) onSave() },
             ),
-            NewAction(
-                icon = { Icon(painterResource(if (weekly) R.drawable.check else R.drawable.refresh), contentDescription = null, modifier = Modifier.size(28.dp)) },
-                text = stringResource(if (weekly) R.string.mix_weekly_on else R.string.mix_save_weekly),
-                onClick = { if (!weekly) onSaveWeekly() },
-            ),
+            if (canRenew) {
+                NewAction(
+                    icon = { Icon(painterResource(if (weekly) R.drawable.check else R.drawable.refresh), contentDescription = null, modifier = Modifier.size(28.dp)) },
+                    text = stringResource(if (weekly) R.string.mix_weekly_on else R.string.mix_save_weekly),
+                    onClick = { if (!weekly) onSaveWeekly() },
+                )
+            } else {
+                null
+            },
             NewAction(
                 icon = { Icon(painterResource(R.drawable.queue_music), contentDescription = null, modifier = Modifier.size(28.dp)) },
                 text = stringResource(R.string.add_to_queue),
@@ -282,6 +313,33 @@ private fun MixPageMenu(
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
     )
 }
+
+/** what a mix from a song or an artist shows while it's being made */
+@Composable
+private fun MixLoading(onBack: () -> Unit) {
+    androidx.activity.compose.BackHandler(onBack = onBack)
+    androidx.compose.foundation.layout.Box(
+        contentAlignment = androidx.compose.ui.Alignment.Center,
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        androidx.compose.foundation.layout.Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+            androidx.compose.material3.CircularProgressIndicator(
+                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.8f),
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(28.dp),
+            )
+            Spacer(Modifier.height(14.dp))
+            androidx.compose.material3.Text(
+                text = stringResource(R.string.mix_seed_building),
+                style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.7f),
+            )
+        }
+    }
+}
+
+/** the size mix art is loaded at: big enough for a card or the page's colour, far lighter than the full size */
+internal const val MIX_ART_SIZE = 544
 
 /** a mix's name: the mood's own ("Chill mix") or built from the genre or artist it grew from */
 @Composable

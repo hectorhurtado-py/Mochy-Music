@@ -188,6 +188,13 @@ class HomeViewModel @Inject constructor(
     /** the ids of the mixes kept as playlists that renew every week */
     val liveMixIds = MutableStateFlow<Set<String>>(emptySet())
 
+    /** mixes made from a song's or an artist's menu, by [seedMixId]; kept while the app is open */
+    val seedMixes = MutableStateFlow<Map<String, HomeMix>>(emptyMap())
+
+    /** the seed mixes that couldn't be made, so their page can say so and close */
+    val seedMixFailed = MutableStateFlow<Set<String>>(emptySet())
+    private val seedMixJobs = HashMap<String, Job>()
+
     // keep video shelf flows lazy so offscreen home tabs stop holding active background combines
     val feedVideoKinds: StateFlow<Map<Int, FeedVideoKind>> = homePage
         .map { page ->
@@ -1126,6 +1133,8 @@ class HomeViewModel @Inject constructor(
                 val fresh = System.currentTimeMillis() - yourMixesBuiltAt < YOUR_MIXES_MAX_AGE_MS
                 if (!force && fresh && yourMixes.value?.isNotEmpty() == true) return@launch
 
+                // on its own the first build waits a moment, so the rest of Home loads and settles first
+                if (!force) kotlinx.coroutines.delay(MIX_BUILD_DELAY_MS)
                 yourMixesLoading.value = true
                 val hideExplicit = context.dataStore.get(HideExplicitKey, false)
                 val built = yourMixesBuilder.build(recommender.profile(signals), hideExplicit, hidesAi())
@@ -1177,6 +1186,40 @@ class HomeViewModel @Inject constructor(
             changed = true
         }
         if (changed) yourMixesBuilder.rememberLive(live)
+    }
+
+    /** makes the mix of a song or an artist for its page, once; a second open shows the same one */
+    fun buildSeedMix(kind: MixSeedKind, id: String, name: String) {
+        val mixId = seedMixId(kind, id)
+        if (mixId in seedMixes.value || seedMixJobs[mixId]?.isActive == true) return
+        seedMixFailed.value = seedMixFailed.value - mixId
+        seedMixJobs[mixId] = viewModelScope.launch(Dispatchers.IO) {
+            val mix = try {
+                val hideExplicit = context.dataStore.get(HideExplicitKey, false)
+                yourMixesBuilder.seedMix(kind, id, name, recommender.profile(signals), hideExplicit, hidesAi())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reportException(e)
+                null
+            }
+            if (mix != null) seedMixes.value = seedMixes.value + (mixId to mix) else seedMixFailed.value = seedMixFailed.value + mixId
+        }
+    }
+
+    /** "not in my mixes": the song leaves every mix on screen now and never comes back in a new one */
+    fun excludeFromMixes(songId: String) {
+        yourMixesBuilder.exclude(songId)
+        fun List<HomeMix>.without() = map { mix -> if (mix.songs.any { it.id == songId }) mix.copy(songs = mix.songs.filter { it.id != songId }) else mix }
+        val moods = yourMixes.value?.without()
+        val styles = styleMixes.value?.without()
+        yourMixes.value = moods
+        styleMixes.value = styles
+        seedMixes.value = seedMixes.value.mapValues { (_, mix) -> listOf(mix).without().first() }
+        viewModelScope.launch(Dispatchers.IO) {
+            // keeps the time they were made, so taking a song out doesn't put off the next new mixes
+            yourMixesBuilder.save(BuiltMixes(moods.orEmpty(), styles.orEmpty()), yourMixesBuiltAt)
+        }
     }
 
     private fun writePlaylistSongs(playlist: com.mochyy.mochymusic.db.entities.PlaylistEntity, mix: HomeMix, replace: Boolean) {
